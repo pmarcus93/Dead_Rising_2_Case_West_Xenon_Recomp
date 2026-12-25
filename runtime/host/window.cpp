@@ -1576,6 +1576,41 @@ uint32_t g_progLastDraw = 0;
 } // namespace
 
 
+// THE SMALL WINDOWS' DRAWING SCALE. The launcher and the first-run progress window are laid
+// out on a fixed canvas (720x458, 640x200) and drawn over the whole window, whatever its
+// size in pixels. Two things make that size differ from the canvas:
+//   * a high-DPI window on macOS has two pixels per point, so its renderer draws into twice
+//     the window's size;
+//   * on Windows this process is DPI-aware (DeclareDpiAwareness says why), so nothing
+//     enlarges its windows for it: at 150% the launcher opened two thirds the size of every
+//     other window, with 7-pixel letters. SmallWindowScale makes the window itself bigger.
+static void FitRendererToCanvas(SDL_Renderer* ren, int w, int h)
+{
+    int pw = 0, ph = 0;
+    if (SDL_GetRendererOutputSize(ren, &pw, &ph) == 0 && pw > 0 && ph > 0)
+        SDL_RenderSetScale(ren, float(pw) / float(w), float(ph) / float(h));
+}
+
+// How many times its canvas a small window should be on this display: Windows' own scale,
+// less if the window would not fit. Elsewhere the desktop does the enlarging (macOS), or
+// its answer cannot be relied on (X11 derives it from the monitor's claimed size): 1.
+static float SmallWindowScale(int display, int w, int h)
+{
+#if defined(_WIN32)
+    float dpi = 0.0f;
+    SDL_Rect room{};
+    if (SDL_GetDisplayDPI(display, nullptr, &dpi, nullptr) == 0 &&
+        SDL_GetDisplayUsableBounds(display, &room) == 0)
+        return std::max(1.0f, std::min({ dpi / 96.0f, float(room.w) * 0.95f / float(w),
+                                         float(room.h) * 0.9f / float(h) }));
+#else
+    (void)display;
+    (void)w;
+    (void)h;
+#endif
+    return 1.0f;
+}
+
 // THE WINDOW ICON (part 104, operator request): the title's own 64x64 dashboard tile,
 // read from the player's unpacked game (host/png_icon.h says why it is read and never
 // shipped). Applied to every window this module creates; a missing or refused file leaves
@@ -1743,6 +1778,8 @@ void Host_DiagVideo()
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
 }
 
+constexpr int kProgressW = 640, kProgressH = 200;
+
 bool Host_ProgressBegin(const char* title)
 {
     if (getenv("CW_NO_WINDOW"))
@@ -1757,13 +1794,17 @@ bool Host_ProgressBegin(const char* title)
                         "console lines only.\n", SDL_GetError());
         return false;
     }
+    const float scale = SmallWindowScale(0, kProgressW, kProgressH);   // opens on display 0
     g_progWindow = SDL_CreateWindow("Dead Rising 2: Case West",
                                     SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                    640, 200, SDL_WINDOW_ALLOW_HIGHDPI);
+                                    int(kProgressW * scale), int(kProgressH * scale),
+                                    SDL_WINDOW_ALLOW_HIGHDPI);
     if (!g_progWindow)
         return false;
     ApplyGameIcon(g_progWindow);
     g_progRenderer = SDL_CreateRenderer(g_progWindow, -1, 0);
+    if (g_progRenderer)
+        FitRendererToCanvas(g_progRenderer, kProgressW, kProgressH);
     if (!g_progRenderer)
     {
         SDL_DestroyWindow(g_progWindow);
@@ -1813,7 +1854,7 @@ void Host_ProgressUpdate(const char* line, float fraction)
     text(24, 24, g_progTitle.c_str(), 3, 245, 235, 200);
     if (line && *line)
         text(24, 70, line, 2, 160, 160, 170);
-    const int barX = 24, barY = 120, barW = 640 - 48, barH = 22;
+    const int barX = 24, barY = 120, barW = kProgressW - 48, barH = 22;
     SDL_SetRenderDrawColor(g_progRenderer, 70, 70, 80, 255);
     SDL_Rect frame{barX, barY, barW, barH};
     SDL_RenderFillRect(g_progRenderer, &frame);
@@ -1918,9 +1959,12 @@ bool Host_RunLauncher()
     // before MSAA and SUBTITLES were added — so the drop hint was drawn at y=416 in a
     // 420-tall window and the line telling a new player where to put their game file
     // was CLIPPED. Grow this whenever a row is added; the formula above says by how much.
+    constexpr int kLauncherW = 720, kLauncherH = 458;
+    const float opened = SmallWindowScale(0, kLauncherW, kLauncherH);   // opens on display 0
     SDL_Window* win = SDL_CreateWindow("Dead Rising 2: Case West",
                                        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                       720, 458, SDL_WINDOW_ALLOW_HIGHDPI);
+                                       int(kLauncherW * opened), int(kLauncherH * opened),
+                                       SDL_WINDOW_ALLOW_HIGHDPI);
     if (!win)
         return true;
     ApplyGameIcon(win);
@@ -2006,6 +2050,7 @@ bool Host_RunLauncher()
     // The dropped-package install writes its progress into THIS window; declared
     // before the loop so the drop handler below can call it.
     auto drawProgress = [&](const std::string& line, float f) {
+        FitRendererToCanvas(ren, kLauncherW, kLauncherH);
         SDL_SetRenderDrawColor(ren, 20, 22, 26, 255);
         SDL_RenderClear(ren);
         LauncherText(ren, 24, 24, UiText(UiStr::Installing), 3, 245, 235, 200);
@@ -2083,6 +2128,8 @@ bool Host_RunLauncher()
         constexpr int kRows = int(sizeof(rows) / sizeof(rows[0]));
 
         // ---- draw ----
+        // Scaled every time, because a move to another display changes it.
+        FitRendererToCanvas(ren, kLauncherW, kLauncherH);
         SDL_SetRenderDrawColor(ren, 20, 22, 26, 255);
         SDL_RenderClear(ren);
         LauncherText(ren, 24, 20, "DEAD RISING 2 - CASE WEST", 3, 245, 235, 200);
