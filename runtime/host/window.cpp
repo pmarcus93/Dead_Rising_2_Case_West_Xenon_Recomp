@@ -813,10 +813,12 @@ void PrintKeyMap()
 }
 
 // What SDL knows the open pad to be. Written on the window thread, read by whoever draws
-// a prompt. Auto while there is no pad; Xbox for one SDL cannot name.
+// a prompt. Auto while there is no pad; Xbox for one nobody can name.
 std::atomic<int> g_detectedLayout{ int(CzPadLayout::Auto) };
 
-CzPadLayout LayoutOf(SDL_GameControllerType type)
+// The maker's USB id decides when SDL has no type for the model: Nintendo's Switch 2 and
+// classic pads on SDL2 2.32, for example. Bluetooth reports the same ids.
+CzPadLayout LayoutOf(SDL_GameControllerType type, uint16_t vendor)
 {
     switch (type)
     {
@@ -830,7 +832,9 @@ CzPadLayout LayoutOf(SDL_GameControllerType type)
         case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
             return CzPadLayout::Nintendo;
         default:
-            return CzPadLayout::Xbox;
+            return vendor == 0x054C   ? CzPadLayout::PlayStation    // Sony
+                   : vendor == 0x057E ? CzPadLayout::Nintendo
+                                      : CzPadLayout::Xbox;
     }
 }
 
@@ -858,10 +862,13 @@ void OpenController(int deviceIndex)
     g_controllerId =
         SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_controller));
     const SDL_GameControllerType type = SDL_GameControllerGetType(g_controller);
-    const CzPadLayout layout = LayoutOf(type);
+    const uint16_t vendor = SDL_GameControllerGetVendor(g_controller);
+    const CzPadLayout layout = LayoutOf(type, vendor);
     g_detectedLayout.store(int(layout), std::memory_order_relaxed);
-    fprintf(stderr, "[host] controller attached: %s (instance %d, SDL type %d, %s layout)\n",
-            SDL_GameControllerName(g_controller), int(g_controllerId), int(type),
+    fprintf(stderr, "[host] controller attached: %s (instance %d, id %04X:%04X, SDL type %d, "
+                    "%s layout)\n",
+            SDL_GameControllerName(g_controller), int(g_controllerId), vendor,
+            SDL_GameControllerGetProduct(g_controller), int(type),
             Settings_PadLayoutName(layout));
 }
 
