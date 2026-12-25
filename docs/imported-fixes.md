@@ -1513,8 +1513,9 @@ to the local checkouts. 0015 and 0018 come along and do nothing while the option
 | **Control** | None in one binary, as in section 19 |
 
 **The smear evidence is Case Zero's.** There, bone weights that summed to 254/255 moved some
-vertices by about 0.6 m, and motion blur smeared Chuck when the camera was close. Case West has
-not been shown to have the smear. A close-camera comparison is owed.
+vertices by about 0.6 m, and motion blur smeared Chuck when the camera was close. A player
+compared a close camera on Chuck here, before and after, and saw no smear in either build. So
+Case West has not been shown to have it, and this import is for correct arithmetic.
 
 The change reaches every use of these instructions, so physics and animation can also differ
 slightly from v1.1.2. On x86 without FMA the helper computes through double; that path has not
@@ -1536,8 +1537,12 @@ v1.1.2's generated code.
 
 * Clean means 0 guest faults, 0 `no translated shader`, `truncated=0` and no freeze.
 * A frame captured at the same moment of both Case 2-1 runs shows the same scene.
-* Both Case 2-1 runs opened `809_monitors.bik`. Nobody watched it play.
+* Both Case 2-1 runs opened `809_monitors.bik`. A player then watched the New Game intro
+  (`800a_intro.bik`) on the after build and reported it good, without sound.
+* The after build wrote a save (`DR2E000.DSF`), and after a restart the title read it back with no
+  error. The log shows no world loaded from it.
+* One session faulted in `FeProbe_Report` while closing, after the save. v1.1.2 does that too
+  (section 17).
 * At 30 fps these runs say nothing about speed or about the section 17 freeze.
 
-**Owed:** a close-camera comparison on Chuck, a save and load, a movie watched to its end, and
-any run on Linux or Windows.
+**Owed:** continuing a game from a save, and any run on Linux or Windows.
