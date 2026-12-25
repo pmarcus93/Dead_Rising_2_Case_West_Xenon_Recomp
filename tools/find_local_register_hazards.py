@@ -26,10 +26,19 @@ that does not:
       between. Under the ABI a callee leaves garbage there, so nobody reads it; a hit
       is a callee that RETURNS something outside r3/f1/v2, and with locals the caller
       would read its own pre-call value instead.
+      The exception, measured on this game: the compiler sees a small callee's code,
+      and keeps CTR live across the call when the callee leaves it alone. The value is
+      the caller's own, which is what a local gives. So a DIRECT callee that makes no
+      calls and never writes a register preserves it. Anything else still clobbers.
 
   H3  (skip_msr) `mfmsr` stops being emitted at all, so its destination register is
       left unwritten. Safe only if that value is never read by anything except the
       `mtmsrd` that is also removed.
+      A call ends the life of the value in r0 and r3-r12: what the caller reads there
+      afterwards is the callee's (r3 is its result). In r14-r31 it lives on. The value
+      could still be an ARGUMENT, so a direct callee is followed, and reading the
+      register there before writing it is a hit. An indirect call or a kernel import
+      cannot be followed; the paths that end at one are counted and printed.
 
 A program that compiles and boots proves none of this, because the failure is a wrong
 value, not a crash. So this tool is the gate for turning an option on: exit 1 means a
@@ -395,7 +404,45 @@ def build_cfg(fn):
     fn.succ = succ
 
 
-def analyse(fn, tracked):
+# Every way a statement can write a register, wherever in the statement it stands.
+# classify() reads a write inside a one-line `if` as a read, which is the safe side for
+# H1 but not here, where a missed write would let a hazard through.
+ANY_WRITE = re.compile(r"(?:--|\+\+)ctx\.(\w+)"
+                       r"|\bctx\.(\w+)(?:\.(\w+))?(?:\[[^\]]*\])?\s*(?:[-+*/|&^]|<<|>>)?=(?!=)"
+                       r"|\bctx\.(\w+)\.(?:compare|setFromMask)\b"
+                       r"|simde_mm_store\w*\((?:\([\w ]+\*\))?ctx\.(\w+)")
+
+
+def may_write(stmt):
+    m = classify(stmt)[1]
+    for g in ANY_WRITE.finditer(stmt):
+        m |= mask(ref_units(g.group(1) or g.group(2) or g.group(4) or g.group(5), g.group(3)))
+    return m
+
+
+class Image:
+    """All functions by name, for the two rules that look at what a call does."""
+
+    def __init__(self, funcs):
+        self.funcs = {f.name: f for f in funcs}
+        self._preserved = {}
+
+    def preserved(self, stmt):
+        """The units a call statement certainly leaves alone (rule H2)."""
+        m = DIRECT.search(stmt)
+        if not m or m.group(1) not in self.funcs:
+            return 0
+        name = m.group(1)
+        if name not in self._preserved:
+            written, calls = 0, False
+            for s in self.funcs[name].stmts:
+                written |= may_write(s)
+                calls |= classify(s)[2]
+            self._preserved[name] = 0 if calls else ~written
+        return self._preserved[name]
+
+
+def analyse(fn, tracked, image=None):
     """Return (h1, h2): lists of (stmt index, units mask) for hazards on `tracked`."""
     n = len(fn.stmts)
     if n == 0:
@@ -416,7 +463,8 @@ def analyse(fn, tracked):
         u = undef_in[k] & ~w
         st = stale_in[k] & ~w
         if call:
-            st |= VOLATILE & tracked
+            kept = image.preserved(fn.stmts[k]) if image else 0
+            st |= VOLATILE & tracked & ~kept
         for j in fn.succ[k]:
             nu = undef_in[j] | u
             ns = stale_in[j] | st
@@ -687,31 +735,49 @@ def read_sync(path):
     return sync
 
 
-def msr_check(fn):
-    """H3: an mfmsr destination read by anything but mtmsrd before it is rewritten."""
+# What a call ends: the registers a callee may freely change (rule H3).
+CALL_ENDS = mask(["r0"] + [f"r{i}" for i in range(3, 13)])
+
+
+def msr_check(fn, image):
+    """H3: an mfmsr destination read by anything but mtmsrd before it is rewritten.
+
+    Returns (hits, ends): hits are (mfmsr stmt, reader's Func, reader's stmt), ends is
+    {"indirect"|"import"|"unknown": paths where the value reached a call nobody can follow}."""
     hits = []
+    ends = defaultdict(int)
     for k, c in enumerate(fn.comments):
         m = re.match(r"mfmsr (r\d+)$", c)
         if not m or not fn.stmts[k].startswith(f"ctx.{m.group(1)}.u64 = ctx.msr"):
             continue
-        reg = m.group(1)
-        bit = BIT[reg]
-        # forward walk over the CFG until every path rewrites reg
+        bit = BIT[m.group(1)]
+        # forward walk over the CFG until every path rewrites the register
         seen = set()
-        work = list(fn.succ[k])
+        work = [(fn, j) for j in fn.succ[k]]
         while work:
-            j = work.pop()
-            if j in seen:
+            f, j = work.pop()
+            if (f.name, j) in seen:
                 continue
-            seen.add(j)
-            r, w, _, _ = classify(fn.stmts[j])
-            if r & bit and not fn.stmts[j].startswith("ctx.msr ="):
-                hits.append((k, j))
+            seen.add((f.name, j))
+            stmt = f.stmts[j]
+            r, w, call, _ = classify(stmt)
+            if r & bit and not stmt.startswith("ctx.msr ="):
+                hits.append((k, f, j))
                 continue
             if w & bit:
                 continue
-            work.extend(fn.succ[j])
-    return hits
+            if call and "__rest" not in stmt and "__save" not in stmt:
+                d = DIRECT.search(stmt)
+                if d and d.group(1) in image.funcs:
+                    if image.funcs[d.group(1)].stmts:
+                        work.append((image.funcs[d.group(1)], 0))
+                elif bit & CALL_ENDS:
+                    ends["indirect" if "PPC_CALL_INDIRECT_FUNC" in stmt else
+                         "import" if "__imp__" in stmt else "unknown"] += 1
+                if bit & CALL_ENDS:
+                    continue
+            work.extend((f, n) for n in f.succ[j])
+    return hits, ends
 
 
 def units_str(m):
@@ -759,9 +825,9 @@ def enabled_groups_from_config():
 
 def self_test(ppc):
     """Known-answer functions. Each must produce exactly the stated hazards."""
-    def fn_from(src):
+    def fn_from(src, name="t"):
         f = Func()
-        f.name, f.file = "t", "t"
+        f.name, f.file = name, "t"
         rows = [l.strip() for l in src.strip().split("\n") if l.strip() and not l.strip().startswith("//")]
         f.stmts = [r.split("  //@ ")[0] for r in rows]
         f.comments = [r.split("  //@ ")[1] if "  //@ " in r else "" for r in rows]
@@ -861,6 +927,75 @@ def self_test(ppc):
         ok = (len(h1), len(h2)) == (e1, e2)
         bad += not ok
         print(f"  {'ok  ' if ok else 'FAIL'} {name}: H1 {len(h1)} (want {e1}), H2 {len(h2)} (want {e2})")
+    def report(ok, text):
+        nonlocal bad
+        bad += not ok
+        print(f"  {'ok  ' if ok else 'FAIL'} {text}")
+
+    # The two rules about calls. sub_82000000 is the callee; None leaves it unknown.
+    LOOP = """
+            ctx.ctr.u64 = ctx.r10.u64;
+            loc_1:
+            sub_82000000(ctx, base);
+            --ctx.ctr.u64;
+            if (ctx.ctr.u32 != 0) goto loc_1;
+            return;"""
+    MSR = "ctx.r3.u64 = ctx.msr;  //@ mfmsr r3\n"
+    RESTORE = "ctx.msr = (ctx.r3.u32 & 0x8020) | (ctx.msr & ~0x8020);  //@ mtmsrd r3,1\n"
+    CALLS = "sub_82000000(ctx, base);\n"
+    USE_R3 = "ctx.r30.u64 = ctx.r3.u64;\nreturn;"
+    call_cases = [
+        ("H2 callee leaves ctr alone", "ctr", LOOP, "ctx.r3.u64 = ctx.r5.u64;\nreturn;", 0),
+        ("H2 callee writes the carry, caller reads ctr", "ctr", LOOP,
+         "if (ctx.r3.u32 == 0) goto loc_2;\nctx.xer.ca = ctx.r3.u32 > 5;\nloc_2:\nreturn;", 0),
+        ("H2 callee writes ctr", "ctr", LOOP, "ctx.ctr.u64 = ctx.r5.u64;\nreturn;", 1),
+        ("H2 callee counts ctr down", "ctr", LOOP, "--ctx.ctr.u64;\nreturn;", 1),
+        ("H2 callee writes ctr on one path", "ctr", LOOP,
+         "if (ctx.r3.u32 == 0) goto loc_2;\nctx.ctr.u64 = 0;\nloc_2:\nreturn;", 1),
+        ("H2 callee writes ctr inside a one-line if", "ctr", LOOP,
+         "if (ctx.r3.u32 == 0) ctx.ctr.u64 = 0;\nreturn;", 1),
+        ("H2 callee calls something", "ctr", LOOP, "sub_82000004(ctx, base);\nreturn;", 1),
+        ("H2 callee ends in a tail call", "ctr", LOOP,
+         "if (ctx.r3.u32 == 0) {\nsub_82000004(ctx, base);\nreturn;\n}\nreturn;", 1),
+        ("H2 callee is not in the image", "ctr", LOOP, None, 1),
+        ("H2 indirect call", "ctr", LOOP.replace("sub_82000000(ctx, base);",
+         "PPC_CALL_INDIRECT_FUNC(ctx.r11.u32);"), "return;", 1),
+        ("H2 kernel import", "ctr", LOOP.replace("sub_82000000", "__imp__KeResetEvent"), "return;", 1),
+        ("H2 an earlier call stays the culprit", "ctr", """
+            ctx.ctr.u64 = ctx.r10.u64;
+            PPC_CALL_INDIRECT_FUNC(ctx.r11.u32);
+            sub_82000000(ctx, base);
+            --ctx.ctr.u64;
+            return;""", "return;", 1),
+        ("H2 callee writes the carry, caller reads it", "xer", """
+            ctx.xer.ca = 1;
+            sub_82000000(ctx, base);
+            ctx.r3.u64 = ctx.r3.u64 + ctx.xer.ca;
+            return;""", "ctx.xer.ca = ctx.r3.u32 > 5;\nreturn;", 1),
+        ("H3 saved, restored, call result read", "msr", MSR + RESTORE + CALLS + USE_R3, "return;", 0),
+        ("H3 saved and restored, the usual pattern", "msr", MSR + RESTORE + "return;", "return;", 0),
+        ("H3 the same after an indirect call", "msr",
+         MSR + "PPC_CALL_INDIRECT_FUNC(ctx.ctr.u32);\n" + USE_R3, "return;", 0),
+        ("H3 the same in r0", "msr", (MSR + CALLS + USE_R3).replace("r3", "r0"), "return;", 0),
+        ("H3 the same in r12", "msr", (MSR + CALLS + USE_R3).replace("r3", "r12"), "return;", 0),
+        ("H3 value read with no call before it", "msr", MSR + RESTORE + USE_R3, "return;", 1),
+        ("H3 value read before the call", "msr", MSR + "ctx.r30.u64 = ctx.r3.u64;\n" + CALLS + "return;",
+         "return;", 1),
+        ("H3 value kept in r31 over the call", "msr",
+         (MSR + CALLS + USE_R3).replace("r3.", "r31.").replace("mfmsr r3", "mfmsr r31"), "return;", 1),
+        ("H3 call on one path only", "msr",
+         MSR + "if (ctx.r4.u32 == 0) goto loc_1;\n" + CALLS + "loc_1:\n" + USE_R3, "return;", 1),
+        ("H3 value is an argument", "msr", MSR + CALLS + "return;", "ctx.r4.u64 = ctx.r3.u64;\nreturn;", 1),
+        ("H3 callee overwrites it first", "msr", MSR + CALLS + "return;",
+         "ctx.r3.s64 = 0;\nctx.r4.u64 = ctx.r3.u64;\nreturn;", 0),
+        ("H3 a register save helper is not a call that ends it", "msr",
+         (MSR + "__restgprlr_29(ctx, base);\n" + USE_R3), "return;", 1),
+    ]
+    for name, g, src, callee, want in call_cases:
+        f = fn_from(src)
+        image = Image([f] + ([fn_from(callee, "sub_82000000")] if callee is not None else []))
+        got = len(msr_check(f, image)[0]) if g == "msr" else len(analyse(f, GROUPS[g], image)[1])
+        report(got == want, f"{name}: {got} (want {want})")
     # the image's own positive control
     files = sorted(glob.glob(os.path.join(ppc, "ppc_recomp.*.cpp")))
     flagged = 0
@@ -880,6 +1015,42 @@ def self_test(ppc):
     bad += not ok
     print(f"  {'ok  ' if ok else 'FAIL'} image control: {flagged} of {found} r12-based ladders flagged under nonarg"
           + ("" if ok else f" (needs an OPTIONS-OFF ppc/: --ppc, tools/gen_ppc_options_off.sh; read {ppc})"))
+
+    # The three functions of this game that the two rules are about, as generated, and
+    # then with one line changed so that the hazard is real (docs/register-hazards.md).
+    names = ("sub_825D4EC0", "sub_825D5188", "sub_82833530", "sub_829D5C98", "sub_829D0B10")
+    image = Image(fn for p in files for fn in parse_functions(p))
+    missing = [n for n in names if n not in image.funcs]
+    if missing:
+        report(False, f"image control: {','.join(missing)} not in {ppc}")
+        return False
+
+    def with_line(name, at, line):
+        """The image with `line` put into one function, before statement `at`."""
+        old = image.funcs[name]
+        new = Func()
+        new.name, new.file = old.name, old.file
+        new.stmts = old.stmts[:at] + [line] + old.stmts[at:]
+        new.comments = old.comments[:at] + ["planted"] + old.comments[at:]
+        build_cfg(new)
+        return Image([new if f is old else f for f in image.funcs.values()])
+
+    hot = with_line("sub_82833530", 0, "ctx.ctr.u64 = ctx.r5.u64;")
+    for name in names[:2]:
+        f = image.funcs[name]
+        got = [len(analyse(f, GROUPS["ctr"], i)[1]) for i in (None, image, hot)]
+        report(got == [1, 0, 1], f"image control: {name}, ctr after its call: {got[1]} (want 0), "
+                                 f"{got[0]} without the rule (want 1), {got[2]} when the callee writes ctr (want 1)")
+    f = image.funcs[names[3]]
+    got = len(msr_check(f, image)[0])
+    report(got == 0, f"image control: {f.name}, mfmsr value: {got} (want 0)")
+    at = next(k for k, c in enumerate(f.comments) if c == "mfmsr r3") + 1
+    used = with_line(f.name, at, "ctx.r30.u64 = ctx.r3.u64;")
+    got = len(msr_check(used.funcs[f.name], used)[0])
+    report(got == 1, f"image control: {f.name} with the value read: {got} (want 1)")
+    arg = with_line(names[4], 0, "ctx.r30.u64 = ctx.r3.u64;")
+    got = len(msr_check(f, arg)[0])
+    report(got > 0, f"image control: {f.name} with its callee reading r3: {got} (want 1 or more)")
     return bad == 0
 
 
@@ -986,20 +1157,23 @@ def main():
     funcs_hit = {"H1": set(), "H2": set()}
     msr_hits = []
     msr_sites = 0
+    msr_ends = defaultdict(int)
     skipped_ladders = 0
+    by_file = {p: list(parse_functions(p)) for p in files}
+    image = Image(fn for fns in by_file.values() for fn in fns)
     for p in files:
         with open(p) as fh:
             text = fh.read()
         so_writers += len(re.findall(r"\bctx\.xer\.so\s*=[^=]", text))
         for pat in (r"^\tPPCRegister r\d+\{\};", r"^\tPPCCRRegister cr\d\{\};", r"^\tPPCRegister ctr\{\};"):
             already_local += len(re.findall(pat, text, re.M))
-        for fn in parse_functions(p):
+        for fn in by_file[p]:
             nfunc += 1
             if tracked & GROUPS["nonvol"] and fn.name.startswith(("__save", "__rest")):
                 skipped_ladders += 1   # non_volatile_as_local elides every call to these
                 continue
             if tracked:
-                h1, h2 = analyse(fn, tracked)
+                h1, h2 = analyse(fn, tracked, image)
                 for kind, hs in (("H1", h1), ("H2", h2)):
                     for k, m in hs:
                         if fn.name in accepted and group_of_units(m) <= accepted[fn.name]:
@@ -1012,8 +1186,12 @@ def main():
                                 by_unit[kind][u].append((fn.name, fn.file, fn.comments[k], fn.stmts[k]))
             if "msr" in groups:
                 msr_sites += sum(1 for c in fn.comments if c.startswith("mfmsr "))
-                for k, j in msr_check(fn):
-                    msr_hits.append((fn.name, fn.comments[k], fn.comments[j]))
+                hits, ends = msr_check(fn, image)
+                for k, f, j in hits:
+                    where = "" if f is fn else f" in {f.name}"
+                    msr_hits.append((fn.name, fn.comments[k], f.comments[j] + where))
+                for kind, n in ends.items():
+                    msr_ends[kind] += n
 
     print(f"functions analysed: {nfunc} in {len(files)} files"
           + (f" ({skipped_ladders} save/restore ladders skipped: non_volatile elides their calls)"
@@ -1042,6 +1220,10 @@ def main():
               f"{len(msr_hits)} of {msr_sites} mfmsr sites")
         for name, c1, c2 in msr_hits[:args.examples]:
             print(f"      {name:<22} {c1:<20} read by: {c2}")
+        print(f"  the leftover value reaches a call that cannot be followed on "
+              f"{sum(msr_ends.values())} paths ("
+              + (", ".join(f"{n} {kind}" for kind, n in sorted(msr_ends.items())) or "none")
+              + "): harmless unless it is an argument there")
         total += len(msr_hits)
     if so_writers and tracked & GROUPS["xer"]:
         total += 1
