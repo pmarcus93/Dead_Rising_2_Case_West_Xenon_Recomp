@@ -1028,7 +1028,15 @@ void NativeKbmKeyEvent(const SDL_KeyboardEvent& e, bool down)
     NativeKbm_PanelKeyLevel(MenuVk(e.keysym), down);
     if (down && Settings_OverlayVisible())
         NativeKbm_NoteDeviceInput(false);
-    if (!g_keyboardFocus ||
+    // A key that went down in the panel stays the panel's until it is let go: held while
+    // the panel closes, it would otherwise reach the game as a repeat of a press the game
+    // never saw, and Esc would back out of the Options menu too.
+    static bool inPanel[SDL_NUM_SCANCODES] = {};
+    if (!down)
+        inPanel[sc] = false;
+    else if (Settings_OverlayVisible())
+        inPanel[sc] = true;
+    if (!g_keyboardFocus || inPanel[sc] ||
         g_debugOverlayVisible.load(std::memory_order_acquire) ||
         Settings_OverlayVisible() || CwOverlay_Open())
         return;
