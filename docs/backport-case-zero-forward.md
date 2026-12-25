@@ -17,7 +17,7 @@ Nothing is ported yet: this is the plan, with the checks that were run to write 
 | `runtime/gpu/vk_renderer.cpp` (about 7,900 diff lines) | 5 conflicts: 2 are the inert ray-tracing stubs, 3 the texture upload path | The biggest file is not the biggest risk |
 | Guest addresses the fork newly depends on | All found here as unique 1.000 shape matches (table below) | No new reverse engineering for pacing, pump or frame caps |
 | Case West recompiled with the current patched XenonRecomp | 0 `jump outside function`, **97 `ERROR:` lines, 96 functions, every one a config override** | Case West has the "stops one step short" bug that Case Zero fixed. memset and memcpy fragments are among them |
-| Register hazard census, all groups | H1 in 8 functions (same number as Case Zero), **H2: 2, H3: 2** (Case Zero had 0 and 0) | The register work needs its own solution here, see story 3.1 |
+| Register hazard census, all groups | H1 in 7 functions (8 before the memset repair), H2 in 2 functions, H3 in 1 function with 2 reads (Case Zero had 0 and 0) | H2 and H3 are false alarms, see [register-hazards.md](register-hazards.md). The detector needs correcting before its gate can pass, see story 3.1 |
 | macOS idle freeze (`e9e0766`) | The same mirror read is in `runtime/gpu/vd.cpp`, twice | Case West on Apple Silicon has the bug |
 
 Evidence, kept locally and not in this repository (merge script and table, recompiler log,
@@ -102,17 +102,25 @@ In this order. Files merge cleanly unless noted.
 
 Highest risk in the plan: a mistake here computes with a zero and says nothing.
 
-- **3.1 Register locals** (#3). Generate `config/local_sync.toml`, the accepted list and the tripwires
-  here. A trial solve listed 241 functions. Before turning options on, resolve what Case Zero did not have:
-  - **H2:** `sub_825D4EC0` and `sub_825D5188` loop on CTR after a call. Until explained, leave
-    `ctr_as_local` off or sync them.
-  - **H3:** `sub_829D5C98`, inside the **Bink** section, uses the `mfmsr` result as a value. Until
-    explained, leave `skip_msr` off.
-  - Host code that uses CTR: `imports.cpp:2988` (fixed by `4720508`) and `debug_tunables_cw.cpp:746`.
-- **3.2 `skip_lr`** (#21). Write a Case West `caller_lr.toml`. Known behavioural readers:
+- **3.1 Register locals** (#3). Generate the accepted list and the tripwires here. The evidence is in
+  [register-hazards.md](register-hazards.md):
+  - **H1:** 7 unreachable functions. Accept them, each with a tripwire.
+  - **H2 and H3** are false alarms: `sub_825D4EC0` and `sub_825D5188` call a function that never touches
+    CTR, and `sub_829D5C98` overwrites the `mfmsr` result before it reads `r3`. Teach the detector both
+    rules. Do not put these on the accepted list: it means "never runs", and they do run.
+  - **Host code that must change:** `imports.cpp:2988` (fixed by `4720508`), `debug_tunables_cw.cpp:746`
+    and `crash_report.cpp` (CTR at 201, 296 and 562). All of it fails to compile until changed.
+  - **Order:** `skip_msr` first, then `cr_as_local`, `xer_as_local`, `reserved_as_local` and
+    `ctr_as_local`.
+  - **Later, only together:** `non_argument_as_local` and `non_volatile_as_local`. These have real
+    hazards. They need `config/local_sync.toml` (240 functions today), and 12 functions whose address is
+    taken must be read first.
+- **3.2 `skip_lr`** (#21). Write a Case West `caller_lr.toml` with the four readers that change behaviour:
   `sub_82792530` and `sub_82790278` (zombie heap), `sub_8246D1A0` (field of view), and
-  `XamGetSystemVersion` (inherited session code). `fe_probe.cpp` and `rumble_guest.cpp` only print it.
-  `caller_lr_selftest.cpp` is written around Case Zero addresses: rewrite it. Gate: `verify_caller_lr.py`.
+  `XamGetSystemVersion` (inherited session code). No fifth was found; the other LR reads only print. A
+  missing target compiles and then misbehaves silently, so the option stays off until the list,
+  `caller_lr.h` and the gate are in. `caller_lr_selftest.cpp` is written around Case Zero addresses:
+  rewrite it. Gate: `verify_caller_lr.py`, with its address table rewritten too.
 - **3.3 Guest memory access on Windows** (`4f9454e`, #33). Rerun `plain_guest_access.py` here.
 
 *Done when* the hazard gate is clean, no tripwire fires over a full play session with movies, and the
