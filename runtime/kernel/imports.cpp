@@ -5479,9 +5479,15 @@ PPC_FUNC(__imp__XamInputGetState)
         // bits, which the reduced native merge no longer produces from keys —
         // OR in the keyboard equivalents for the PUMP ONLY (the guest pad
         // state is untouched, so nothing reaches the game twice).
+        // ONLY USER 0 PUMPS. The title polls every user, and the pump's edge detection keeps
+        // ONE previous-buttons word: the other users arrived with 0, so every cycle cleared
+        // it and a key still held read as a NEW press on user 0's next poll. Only the 180 ms
+        // cooldown stood between a hold and a repeat (Case Zero 36af6c3).
         if (padUser == 0)
+        {
             buttons |= NativeKbm_PanelButtons();
-        PcOptions_Pump(ctx, base, buttons);
+            PcOptions_Pump(ctx, base, buttons);
+        }
     }
 
     ctx.r3.u64 = result;
