@@ -6320,12 +6320,29 @@ void CreateStoreMirror()
     }
     R->mirrorPending.clear();
     static const bool off = EnvOn("CW_VK_NO_STORE_MIRROR");
-    if (off || !R->persistOn || !R->persist.buffer)
+    // macOS: OFF BY DEFAULT (Case Zero d6125ca). The mirror keeps a discrete card from
+    // fetching vertices over PCIe. Apple silicon has one memory, which the GPU already
+    // reads the store from, so the mirror was a second 1 GB copy of it plus a copy per
+    // slot. CW_VK_STORE_MIRROR=1 brings it back; CW_VK_NO_STORE_MIRROR=1 wins over it.
+    // macOS only: an AMD APU's device-local heap is a separate carve-out, where the
+    // mirror may still pay, and nobody has measured it there.
+#if defined(__APPLE__)
+    static const bool appleOff = !EnvOn("CW_VK_STORE_MIRROR");
+#else
+    static const bool appleOff = false;
+#endif
+    if (off || appleOff || !R->persistOn || !R->persist.buffer)
     {
-        if (off)
+        static bool said = false;   // this runs again after every growth of the store
+        if (off && !said)
             fprintf(stderr, "[vk] CW_VK_NO_STORE_MIRROR=1 — the stream store stays in "
                             "system RAM and the GPU fetches every vertex over PCIe (the "
                             "part-105 renderer, same binary)\n");
+        else if (appleOff && !said)
+            fprintf(stderr, "[vk] stream store mirror OFF on macOS (unified memory: it "
+                            "would duplicate the store in the same RAM). "
+                            "CW_VK_STORE_MIRROR=1 turns it on\n");
+        said = true;
         return;
     }
     VkDeviceSize heapBytes = 0;
