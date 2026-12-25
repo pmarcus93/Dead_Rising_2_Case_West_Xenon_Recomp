@@ -1644,7 +1644,7 @@ Linux or Windows.
 
 ---
 
-## 22. One settings menu for the launcher and the game (2026-12-25)
+## §22: One settings menu for the launcher and the game (2026-12-25)
 
 | | |
 |---|---|
@@ -1725,8 +1725,10 @@ LOCKED and names it.
   38 lines too short.
 * The pictures of each tab were looked at, for both menus.
 
-**Owed:** both menus on a real screen, with keyboard, mouse and pad; live resolution, VSync and
-frame cap from the panel; dropping a package; a 16:10 screen; Windows and Linux builds. The
+* The owner tried the menus on a Mac on 2026-12-25 and reports that they work. Which rows and
+  which devices were tried was not recorded.
+
+**Owed:** dropping a package; a 16:10 screen; Windows and Linux builds. The
 commits of this section were built together, not one by one.
 
 ## §23: Case Zero's main menu without the online rows (2026-12-25)
@@ -1794,12 +1796,16 @@ Two hidden debug rows above StartGame are unchanged.
 `Demo` menu in `title.txt` keeps its JOIN row: only the `enable_e3_demo_experience` setting shows
 it, and no text file in the game's archives sets that.
 
-**Owed:** a look at the main menu in the game, with keyboard and with pad.
+**In the game** (Mac, 2026-12-25): the log shows the title served the new `mainmenu.big`, with 0 guest
+faults and no freeze. The owner tried the menus and reports that they work. Which rows and which
+devices were tried was not recorded.
 
-## 24. The draw thread does less per frame (2026-12-25)
+**Owed:** Windows and Linux.
+
+## §24: The draw thread does less per frame (2026-12-25)
 
 From Case Zero Recomp Forward #4: `3a2fe71` and `0db0ebe`, each with its part of the review fix
-`86a4f85`. On for every platform, as there. (Sections 22 and 23 belong to the menu branches.)
+`86a4f85`. On for every platform, as there.
 
 | part | what changes | control |
 |---|---|---|
