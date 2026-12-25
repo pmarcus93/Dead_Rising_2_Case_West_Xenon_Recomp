@@ -63,7 +63,8 @@ static void Load(const std::string& lines)
         << "\nvsync=" << d.vsync << "\nshadow_tier=" << d.shadowTier << "\nmsaa=" << d.msaa
         << "\nfps_cap=" << d.fpsCap << "\nfov=" << d.fov << "\nrt_shadows=0\ncrowd_lod_x10="
         << d.crowdLodX10 << "\nshadow_bias_x100=" << d.shadowBiasX100 << "\nmouse_sens="
-        << d.mouseSens << "\nlanguage=" << d.language << "\n" << lines;
+        << d.mouseSens << "\nlanguage=" << d.language << "\ncontroller_layout="
+        << int(d.padLayout) << "\n" << lines;
     Settings_Load(g_file.string());
 }
 
@@ -257,7 +258,7 @@ static void Values()
                Settings_ShadowTier() == 1 && Settings_Msaa() == 4 && Settings_FpsCap() == 90 &&
                Settings_Fov() == -3 && Settings_CrowdLodX10() == 5 &&
                Settings_ShadowBiasX100() == 100 && Settings_MouseSens() == 8 &&
-               Settings_Language() == 5;
+               Settings_Language() == 5 && Settings_PadLayout() == CzPadLayout::Auto;
     };
     Check(kept(), "an old settings file loads with every value kept");
     const auto written = fs::last_write_time(g_file);
@@ -477,6 +478,17 @@ static void Mouse()
     m.padPrompts = true;
     Check(Has(Look(Row::Resolution, Screen(2560, 1440, true), { Tab::Display, 0, 2560, 1440 }).help,
               "ENTER") && std::string(PadButtonName(kA)) == "A", "a button is named by what was used last");
+    m.padPrompts = false;
+    Check(Value(Row::PadLayout, m) == "AUTO", "controller layout: AUTO alone without a pad");
+    m.padDetected = CzPadLayout::PlayStation;
+    Check(Value(Row::PadLayout, m) == "AUTO (PLAYSTATION)", "and it names the pad it found");
+    c = At(Row::PadLayout, m);
+    Press(kRight, m, c);
+    Check(Value(Row::PadLayout, m) == "XBOX" && Saved("controller_layout=1"), "a step is saved");
+    Load("controller_layout=3\n");
+    Check(Value(Row::PadLayout, m) == "NINTENDO", "a chosen layout stands alone");
+    Load("controller_layout=9\n");
+    Check(Settings_PadLayout() == CzPadLayout::Auto, "a layout that does not exist is ignored");
     m.inGame = true;
     c = {};
     Check(Press(kB, m, c).close, "panel: B closes at once");
@@ -563,6 +575,7 @@ static void Layout(const char* dump)
                 const bool inGame = variant & 1, pinned = variant & 4;
                 Machine m = Screen(3840, 2160, inGame);
                 m.padPrompts = variant & 2;
+                m.padDetected = variant & 2 ? CzPadLayout::PlayStation : CzPadLayout::Auto;
                 if (variant & 8)     // everything differs from what is running
                 {
                     m.runningW = inGame ? 2560 : 0;

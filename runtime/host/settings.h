@@ -148,6 +148,16 @@ int  Settings_Language();
 // recognise and (correctly) wrote nothing. Cached on first call, like the kernel's was.
 int  Settings_EffectiveLanguage();
 void Settings_SetLanguage(int id);
+
+// CONTROLLER LAYOUT: whose names and shapes the button prompts carry. It never moves a
+// button: every pad is read by position (host/window.cpp, ReadPadsByPosition). AUTO takes
+// what SDL says about the pad that is plugged in (Host_PadLayout); the other three are for
+// pads that do not say what they are, such as an 8BitDo with Nintendo's lettering.
+enum class CzPadLayout : int { Auto = 0, Xbox = 1, PlayStation = 2, Nintendo = 3 };
+CzPadLayout Settings_PadLayout();
+void Settings_SetPadLayout(CzPadLayout layout);
+const char* Settings_PadLayoutName(CzPadLayout layout);
+
 void Settings_SetRtShadows(int tier);
 int  Settings_ShadowRow();      // 0..2 raster, 3..5 RT (parked; see settings.cpp)
 void Settings_SetShadowRow(int row);
@@ -177,6 +187,7 @@ struct CzSettingsDefaults
     uint32_t resW, resH;
     bool vsync;
     int shadowTier, msaa, fpsCap, fov, crowdLodX10, shadowBiasX100, mouseSens, language;
+    CzPadLayout padLayout;
 };
 CzSettingsDefaults Settings_Defaults();
 

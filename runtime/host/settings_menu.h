@@ -25,6 +25,8 @@
 
 #include "settings.h"
 
+#include "settings.h"
+
 namespace SettingsMenu
 {
 // Buttons are XInput's bits, because the in-game panel receives the guest's pad word. The
@@ -55,7 +57,7 @@ enum class Row : int
 {
     Resolution, DisplayMode, VSync, FrameCap, FieldOfView,
     Shadows, ShadowBias, Msaa, ZombieDetail,
-    MouseSensitivity, Subtitles,
+    PadLayout, MouseSensitivity, Subtitles,
     Count   // also "no row": the player is on the tabs
 };
 
@@ -64,6 +66,7 @@ struct Machine
 {
     bool inGame = false;         // the panel; false = the launcher
     bool padPrompts = false;     // name pad buttons rather than keys
+    CzPadLayout padDetected = CzPadLayout::Auto; // the pad plugged in; Auto = none
     uint32_t screenW = 0, screenH = 0;                    // 0 = unknown
     std::vector<std::pair<uint32_t, uint32_t>> sizes;     // the Resolution row's list
     uint32_t runningW = 0, runningH = 0;                  // 0 in the launcher

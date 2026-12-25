@@ -121,6 +121,7 @@ Range RangeOf(Row r, const Machine& m)
         case Row::DisplayMode:      return { 0, Settings_DisplayModeCount() - 1, 1, true };
         case Row::VSync:            return { 0, 1, 1, true };
         case Row::FrameCap:         return { 0, kCapCount - 1, 1, false };
+        case Row::PadLayout:        return { 0, 3, 1, true };
         case Row::Subtitles:        return { 0, 5, 1, true };
         // Degrees from the game's own camera (part 61).
         case Row::FieldOfView:      return { -10, 30, 1, false };
@@ -142,6 +143,7 @@ int Get(Row r, const Machine& m)
         case Row::DisplayMode:      return int(Settings_DisplayMode());
         case Row::VSync:            return Settings_VSync() ? 1 : 0;
         case Row::FrameCap:         return CapIndex(Settings_FpsCap());
+        case Row::PadLayout:        return int(Settings_PadLayout());
         case Row::Subtitles:        return LanguageIndex(Settings_Language());
         case Row::FieldOfView:      return Settings_Fov();
         // A file that still carries an RT choice shows its raster tier while the RT
@@ -163,6 +165,7 @@ void Set(Row r, int v)
         case Row::DisplayMode:      Settings_SetDisplayMode(CzDisplayMode(v)); break;
         case Row::VSync:            Settings_SetVSync(v != 0); break;
         case Row::FrameCap:         Settings_SetFpsCap(kCaps[v]); break;
+        case Row::PadLayout:        Settings_SetPadLayout(CzPadLayout(v)); break;
         case Row::Subtitles:        Settings_SetLanguage(kLanguageIds[v]); break;
         case Row::FieldOfView:      Settings_SetFov(v); break;
         case Row::Shadows:          Settings_SetShadowRow(v); break;
@@ -182,6 +185,7 @@ int Default(Row r)
         case Row::DisplayMode:      return int(d.displayMode);
         case Row::VSync:            return d.vsync ? 1 : 0;
         case Row::FrameCap:         return CapIndex(d.fpsCap);
+        case Row::PadLayout:        return int(d.padLayout);
         case Row::Subtitles:        return LanguageIndex(d.language);
         case Row::FieldOfView:      return d.fov;
         case Row::Shadows:          return d.shadowTier;
@@ -202,6 +206,7 @@ std::string Text(Row r, int v)
     {
         case Row::DisplayMode: return Settings_DisplayModeName(CzDisplayMode(v));
         case Row::VSync: return UiText(v ? UiStr::On : UiStr::Off);
+        case Row::PadLayout: return Settings_PadLayoutName(CzPadLayout(v));
         case Row::Subtitles: return kLanguageNames[std::clamp(v, 0, 5)];
         case Row::Shadows: return UiText(kShadow[std::clamp(v, 0, 5)]);
         case Row::FrameCap:
@@ -350,6 +355,7 @@ UiStr LabelOf(Row r)
         case Row::ShadowBias:       return UiStr::ShadowBias;
         case Row::Msaa:             return UiStr::Msaa;
         case Row::MouseSensitivity: return UiStr::MouseSensitivity;
+        case Row::PadLayout:        return UiStr::PadLayout;
         case Row::Subtitles:        return UiStr::Subtitles;
         default:                    return UiStr::ZombieDetail;
     }
@@ -368,6 +374,7 @@ UiStr HelpOf(Row r)
         case Row::ShadowBias:       return UiStr::HelpShadowBias;
         case Row::Msaa:             return UiStr::HelpMsaa;
         case Row::MouseSensitivity: return UiStr::HelpMouseSensitivity;
+        case Row::PadLayout:        return UiStr::HelpPadLayout;
         case Row::Subtitles:        return UiStr::HelpSubtitles;
         default:                    return UiStr::HelpZombieDetail;
     }
@@ -411,7 +418,7 @@ const char* RowName(Row r)
     static constexpr const char* kNames[] = {
         "resolution", "display mode", "vsync", "frame cap", "field of view",
         "shadows", "shadow bias", "msaa", "zombie detail",
-        "mouse sensitivity", "subtitles", "the tabs"
+        "controller layout", "mouse sensitivity", "subtitles", "the tabs"
     };
     static_assert(sizeof(kNames) / sizeof(kNames[0]) == size_t(Row::Count) + 1);
     return kNames[size_t(r)];
@@ -427,7 +434,7 @@ std::vector<Row> Rows(Tab tab, const Machine&)
         case Tab::Graphics:
             return { Row::Shadows, Row::ShadowBias, Row::Msaa, Row::ZombieDetail };
         default:
-            return { Row::MouseSensitivity, Row::Subtitles };
+            return { Row::PadLayout, Row::MouseSensitivity, Row::Subtitles };
     }
 }
 
@@ -491,6 +498,10 @@ View Look(Row r, const Machine& m, const Cursor& c)
     {
         const int now = Get(r, m);
         v.value = Text(r, now);
+        // AUTO alone would not say whether the pad was recognised.
+        if (r == Row::PadLayout && CzPadLayout(now) == CzPadLayout::Auto &&
+            m.padDetected != CzPadLayout::Auto)
+            v.value += std::string(" (") + Settings_PadLayoutName(m.padDetected) + ")";
         standard = Text(r, Default(r));
         if (r == Row::Msaa && m.inGame)
         {

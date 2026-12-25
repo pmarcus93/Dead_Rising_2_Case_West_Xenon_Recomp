@@ -28,6 +28,7 @@ enum class UiStr
     ShadowBias,
     Msaa,
     ZombieDetail,
+    PadLayout,
     MouseSensitivity,
     Subtitles,
     // what each row does, one line
@@ -40,6 +41,7 @@ enum class UiStr
     HelpShadowBias,
     HelpMsaa,
     HelpZombieDetail,
+    HelpPadLayout,
     HelpMouseSensitivity,
     HelpSubtitles,
     // what each tab holds, shown while the player is on the tabs
