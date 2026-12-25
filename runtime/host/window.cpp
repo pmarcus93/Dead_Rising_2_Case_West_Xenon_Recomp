@@ -2045,6 +2045,7 @@ bool Host_RunLauncher(const std::string& xexPath)
     SettingsMenu::Picture picture;
     uint32_t keyHeld = 0, padHeld = 0, stickHeld = 0;
     bool pad = g_controller != nullptr;     // which buttons the hints name
+    bool padPlayed = false;                 // PLAY was pressed on the pad
     bool installed = gameReady();
     uint32_t looked = 0;                    // when the screen was last asked about
     float lastScale = 0.0f;                 // and how big a window it wants
@@ -2213,8 +2214,15 @@ bool Host_RunLauncher(const std::string& xexPath)
                 break;
             }
             case SDL_CONTROLLERDEVICEADDED:
+            {
+                const bool had = g_controller != nullptr;
                 OpenController(e.cdevice.which);
+                // A PlayStation or Nintendo pad is named as soon as it is there, as one
+                // connected before the launcher is. An Xbox pad waits for its first press.
+                if (!had && g_controller && Host_PadLayout() != CzPadLayout::Xbox)
+                    pad = true;
                 break;
+            }
             case SDL_CONTROLLERDEVICEREMOVED:
                 CloseController(e.cdevice.which);
                 padHeld = stickHeld = 0;
@@ -2272,6 +2280,7 @@ bool Host_RunLauncher(const std::string& xexPath)
                     SettingsMenu::Point(a, false, machine, cur);
                 break;
             case SDL_MOUSEBUTTONDOWN:
+                padPlayed = false;
                 if (e.button.button == SDL_BUTTON_LEFT && pointAt(e.button.x, e.button.y, a))
                     act(SettingsMenu::Point(a, true, machine, cur));
                 break;
@@ -2291,11 +2300,16 @@ bool Host_RunLauncher(const std::string& xexPath)
                         SettingsMenu::Repeats(SettingsMenu::Selected(machine, cur), machine));
         for (uint32_t bit = 1; bit <= SettingsMenu::kY; bit <<= 1)
             if (pressed & bit)
+            {
+                padPlayed = (padHeld & bit) != 0;
                 act(SettingsMenu::Press(bit, machine, cur));
+            }
     }
 
     if (play)
         Settings_Save();
+    if (play && padPlayed)
+        NativeKbm_NoteDeviceInput(true);     // the game's first prompts are for the pad too
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     // Video stays initialized — the progress window or the game window comes next.
@@ -3261,14 +3275,28 @@ void Host_WindowRun()
             HostPadState merged = ReadController();
             // Device-follow: deliberate pad input (a button, a trigger, or a
             // stick past the reference deadzone — their pad DRIFTS at 18%, so
-            // idle must not count) flips the prompt art to the Xbox glyphs.
-            if (merged.buttons || merged.leftTrigger > 40 ||
+            // idle must not count) flips the prompt art to the pad's glyphs.
+            const bool padInput =
+                merged.buttons || merged.leftTrigger > 40 ||
                 merged.rightTrigger > 40 ||
                 merged.thumbLX > 8000 || merged.thumbLX < -8000 ||
                 merged.thumbLY > 8000 || merged.thumbLY < -8000 ||
                 merged.thumbRX > 8000 || merged.thumbRX < -8000 ||
-                merged.thumbRY > 8000 || merged.thumbRY < -8000)
+                merged.thumbRY > 8000 || merged.thumbRY < -8000;
+            // The layout changing under a player on the pad is enough by itself: another pad
+            // took over, the CONTROLLER LAYOUT row moved, or the key prompts just became
+            // able to follow (they boot as keys) after PLAY was pressed on a pad. Starting
+            // from Xbox leaves an Xbox pad as it was: named at its first press.
+            static CzPadLayout shown = CzPadLayout::Xbox;
+            const CzPadLayout layout = Host_PadLayout();
+            const bool follow = layout != shown && g_controller && NativeKbm_Active() &&
+                                NativeKbm_LastInputIsPad();
+            if (padInput || follow)
+            {
                 NativeKbm_NoteDeviceInput(true);
+                if (NativeKbm_Active())
+                    shown = layout;
+            }
             const HostPadState kb = ReadKeyboard();
             // A DRIFTING PAD MUST NOT FIGHT THE KEYBOARD (the operator's first
             // keyboard sitting: their idle controller sat at L=(5539,5956) — 18%
