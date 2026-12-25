@@ -37,7 +37,7 @@ What each patch is for is in its commit message. The ones that matter most to ge
   are off, as they are.
 
 **The CI builds do not use this directory.** They apply the older combined patches in
-`tools/ci/`, which stop before 0015.
+`tools/ci/`, which stop before 0014.
 
 **XenonLive is not in this directory, and the build needs it.** The online layer
 (`libxlive`, and the launcher's in-game overlay) comes from two separate public

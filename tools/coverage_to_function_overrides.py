@@ -358,10 +358,9 @@ def main():
             continue
         # Xenia's record carries the address of the function's LAST instruction
         # (inclusive), not one past it. `end - start` dropped that instruction, which
-        # is almost always the blr/b/bctr, so every function this tool added and no
-        # later tool widened fell off its end into the next function's code (97 entries
-        # here, memset and memcpy pieces among them: docs/imported-fixes.md section
-        # 19). +4 includes it.
+        # is almost always the blr/b/bctr. The generated function then returned early, so
+        # a lost final `b` skipped the code it jumps to (97 entries here lost their last
+        # instruction, 45 of them a `b`: docs/imported-fixes.md section 19). +4 includes it.
         size = end - start + 4
         # A function must be a sane, word-aligned, in-image extent. Anything
         # else means Xenia's bounds and ours disagree about what this even is.

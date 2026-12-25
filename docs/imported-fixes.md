@@ -1462,3 +1462,82 @@ saved uncapped runs (two of v1.1.2, two of the section 17 build): 27-29% of the 
 **Left out:** the iPad mode, the `full` route, `CZ_DEBUG_FLAGS`, `CZ_SETTINGS_FILE`,
 `CZ_STATE_TRACE` and the pacing graph, none of which exist here. `tile-once` is kept but cannot
 score until `CW_PM4_TILE_ONCE` is ported. Windows and Linux have not been run.
+
+## §19: Case Zero's whole functions: the lost last instruction, and memset (2026-12-25)
+
+| | |
+|---|---|
+| **Source** | Case Zero Recomp Forward `d684ced` (XenonRecomp patch 0016), `d3b44cb` (the size fix) and the config part of `7e046e1` (memset), all #3. `patches/` as at `5afe659` |
+| **Method** | The tool: `git merge-file`, 0 conflicts, then its comment adapted. The config: Case West's own addresses, edited from this image's recompiler log |
+| **Defect** | Xenia's coverage record gives the address of a function's LAST instruction. The tool took it as the end, so every entry it wrote lost that instruction. Patch 0016 reports each one as an `ERROR:` line; before it they were silent |
+| **Here** | 97 entries. The dropped word is a `blr` in 52, which changes nothing because the generated function returned there anyway, and a `b` in 45, whose jump was skipped |
+| **Fix** | 96 entries are 4 bytes longer, 1 is removed, memset is added. The other 38 are unchanged |
+| **Control** | No switch is possible: the change is in generated code. Compare with a build of the old `ppc/` |
+
+**The entry that was removed.** `0x8235BEC8` is two instructions inside `sub_82358CA0`, a store
+and a branch back to `0x8235907C`. It never was a function. Its old size hid that: with the
+branch included, `find_dropped_branches.py` reported it as a split function. Every direct
+branch to it is inside `sub_82358CA0`, which has its own correct copy, and no word in the image
+holds its address. **For another port: rerun the dropped-branch check after correcting sizes.
+A cut-off entry hides a bad one.**
+
+**memset.** `.pdata` gives its last byte stores an entry of their own (`0x8282ECD0`), and memset
+(`0x8282EC40`) reached them only by running off its end. The old code returned there, so a fill
+whose tail was 2 or 3 bytes left the last 1 or 2 unwritten. It is now one function of `0xA0`
+bytes, up to the `blr` at `0x8282ECDC`.
+
+**Ten other functions** run on into the next one and now continue there as a tail call. The
+recompiler lists them as `Fall-through:`. In v1.1.2 they returned early.
+
+| check | before | after |
+|---|---|---|
+| `ERROR:` lines | 97 | 0 |
+| `jump outside function` | 0 | 0 |
+| `Fall-through: sub_8282EC40` | 1 | 0 |
+| dropped branches | 0, with the last instructions missing | 0 |
+| unlowered switches | not run | 0 defects |
+
+`tools/coverage_to_function_overrides_test.py` feeds the tool a one-record trace: size `0x14`
+for a last instruction at start + `0x10`. The old tool gives `0x10`.
+
+**patches/** Both sets apply with `git am` to fresh upstream clones, and the trees are identical
+to the local checkouts. 0015 and 0018 come along and do nothing while the options are off.
+
+## §20: Case Zero's fused multiply-add (2026-12-25)
+
+| | |
+|---|---|
+| **Source** | Case Zero Recomp Forward `a7cab03` (#14): XenonRecomp patch 0017 |
+| **Defect** | `vmaddfp` and `vnmsubfp` were a multiply and then an add, so they rounded twice. The console rounds once |
+| **Here** | 4,429 `ppc_vmaddfp` calls (115 from `vmaddcfp128`) in 57 generated files, and 1,263 `ppc_vnmsubfp` calls. v1.1.2 has none |
+| **Control** | None in one binary, as in section 19 |
+
+**The smear evidence is Case Zero's.** There, bone weights that summed to 254/255 moved some
+vertices by about 0.6 m, and motion blur smeared Chuck when the camera was close. Case West has
+not been shown to have the smear. A close-camera comparison is owed.
+
+The change reaches every use of these instructions, so physics and animation can also differ
+slightly from v1.1.2. On x86 without FMA the helper computes through double; that path has not
+been compiled or run for this port.
+
+## Runs for §19 and §20
+
+M4 Pro, macOS 27.3, one run each, in a window: `CW_FPS_CAP=30`, `CW_VK_MSAA=1`, no sound, Metal
+HUD, `CW_RING_TRACE=1`, a save folder per run. "Before" is the section 17 build, which has
+v1.1.2's generated code.
+
+| run | build | time | result | peak draws |
+|---|---|---|---|---|
+| `--smoke` | after | | exit 0 | |
+| title | after | 50 s | clean | 769 |
+| DebugJump, Case 2-1 | after | 130 s | clean | 1,823 |
+| DebugJump, Case 2-1 | before | 129 s | clean | 1,823 |
+| AutoChuck crowd | after | 145 s | clean | 4,937 |
+
+* Clean means 0 guest faults, 0 `no translated shader`, `truncated=0` and no freeze.
+* A frame captured at the same moment of both Case 2-1 runs shows the same scene.
+* Both Case 2-1 runs opened `809_monitors.bik`. Nobody watched it play.
+* At 30 fps these runs say nothing about speed or about the section 17 freeze.
+
+**Owed:** a close-camera comparison on Chuck, a save and load, a movie watched to its end, and
+any run on Linux or Windows.
