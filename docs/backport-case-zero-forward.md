@@ -89,9 +89,9 @@ In this order. Files merge cleanly unless noted.
 
 | story | source | note for Case West |
 |---|---|---|
-| **2.1 macOS submit path** | first part of #2 | Fence wait parks on `os_sync_wait_on_address`; MoltenVK encodes on its own queue; 3 frames in flight; 2048-draw chunks; stream mirror off on unified memory. One conflict in `fence_wait.cpp` |
+| **2.1 macOS submit path** | first part of #2 | Fence wait parks on `os_sync_wait_on_address`; MoltenVK encodes on its own queue; 3 frames in flight; 2048-draw chunks; stream mirror off on unified memory. Merged with 0 conflicts. `af6f8ec` came with it, not with 2.3 |
 | **2.2 cz-draw cuts** | #4 | Command buffer reset on a helper, replay progress published less often |
-| **2.3 Per-draw caches and texture uploads** | #17, #19 | The largest change. Keep the ray-tracing stubs as they are. Take `af6f8ec` and #36 with it |
+| **2.3 Per-draw caches and texture uploads** | #17, #19 | The largest change. Keep the ray-tracing stubs as they are. Take #36 with it (`af6f8ec` is already in) |
 | **2.4 Draw the tiled scene once** | #25, #26, #27 | Import with `CW_PM4_TILE_ONCE=0`, run `pm4_tile_replay_diff.py` on whole Case West frames, and only then make it the default. Bink movies are the case that Case Zero never tested |
 | **2.5 Pump wake, late frames, thread placement** | #27, #28, #18 | Hook `0x825B6418`. This game never names its threads, so keep the binding by identity in `guest_thread.cpp` |
 | **2.6 Many-core round** | #33 | Shared cache lines, screen extents, critical section clock. Mostly a Windows gain |

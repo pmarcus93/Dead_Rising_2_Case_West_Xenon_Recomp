@@ -1546,3 +1546,85 @@ v1.1.2's generated code.
 * At 30 fps these runs say nothing about speed or about the section 17 freeze.
 
 **Owed:** continuing a game from a save, and any run on Linux or Windows.
+
+## §21: Case Zero's macOS submit path, and the crash fix for parallel recording (2026-12-25)
+
+| | |
+|---|---|
+| **Source** | Case Zero Recomp Forward, all #2: `ab93a33`, `a35f13f`, `5f1de57` (`7e20bc4` measured it again and kept it), `0e5edc3`, `d6125ca`. Then `af6f8ec`, which came later |
+| **Method** | `git merge-file` per commit, renamed. 0 conflicts in the five; the plan expected one in `fence_wait.cpp`. `af6f8ec` conflicted in six places, because later Case Zero work surrounds it, and was fitted by hand |
+| **Guest addresses** | None added or changed. The fence wait keeps this game's own two |
+| **Platforms** | The first five change defaults on macOS only. The crash fix and the slot fix are for every platform |
+| **Status** | Correct in the short capped runs below. **Speed has not been measured here** |
+
+| change | source | control |
+|---|---|---|
+| The fence wait sleeps on the fence word (macOS 14.4 or later), at most 1 ms at a time | `ab93a33` | `CW_FENCE_PARK=0` |
+| MoltenVK turns commands into Metal on its own queue | `a35f13f` | `CW_MVK_SYNC_SUBMIT=1` |
+| Three frames in flight, was two. One more frame of latency | `5f1de57` | `CW_VK_FRAMES_IN_FLIGHT=2` |
+| Recording chunks of 2048 draws, was 512 | `0e5edc3` | `CW_VK_RECORD_CHUNK=512` |
+| No second 1 GB copy of the vertex store | `d6125ca` | `CW_VK_STORE_MIRROR=1` |
+| A recording worker can no longer take a chunk of the previous frame | `af6f8ec` | none, as in Case Zero |
+
+**Not from Case Zero: one vertex slot per frame in flight.** A review of this import found that
+three frames in flight broke the vertex store. A stream that the game rewrites every frame
+alternated between two slots, which is safe only with two frames in flight. With three, frame
+F overwrote the slot that frame F-2 could still be drawing from: a wrong mesh, with no error.
+It now rotates through as many slots as there are frames in flight. A small model of the ring
+gives an overwrite on nearly every rewrite with two slots and three frames, and none with three
+slots. It was never seen on screen here. **Case Zero has the same code at `5afe659` and also
+defaults to three on macOS, so it needs this fix too.**
+
+**Why `af6f8ec` came now** and not with the per-draw caches, as planned: this game has the same two counters, and they
+are reset every frame. Case Zero crashed in 7 of 7 uncapped crowd runs before it and in 0 of 4
+after. That crash has not been identified here.
+
+**One difference from `a35f13f`:** the explicit `MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS` variable is
+tested first, so the log names the side in use when both variables are set.
+
+**For a wrong or flickering picture on a Mac,** try `CW_MVK_SYNC_SUBMIT=1`, then
+`CW_VK_FRAMES_IN_FLIGHT=2`.
+
+**Left out:** `187e943` makes Case Zero's fall guard read the clock less often. The fall guard is part
+of that port's added co-op and was never imported (section 14). There is nothing here to change.
+
+**Chunks of 2048 all but switch parallel recording off here.** With them the crowd level recorded
+0.0 chunks a frame in all 21 samples of the run (the counter rounds, and two chunks were seen):
+the draw thread records nearly everything itself. With 512 it was 0 to 3.2 chunks a frame. No
+pass in this game's crowd is big enough, unlike in Case Zero. Fewer chunks cost the GPU less and
+the draw thread more, and which one wins here is not known. **Measure this value first when
+speed is measured.** It also means the race that `af6f8ec` closes is rarely met at the default.
+
+**Runs.** M4 Pro, macOS 27.3, in a window: `CW_FPS_CAP=30`, `CW_VK_MSAA=1`, no sound, Metal HUD,
+`CW_RING_TRACE=1`, a save folder per run. "Before" is the section 19 and 20 build.
+
+| run | build | time | result | peak draws |
+|---|---|---|---|---|
+| `--smoke` | after | | exit 0 | |
+| title | after | 50 s | clean | 771 |
+| Case 2-1 | after, without the slot fix | 130 s | clean | 1,823 |
+| Case 2-1 | after | about 70 s, stopped by hand | clean until then | 1,821 |
+| crowd | after | 110 s | clean | 4,612 |
+| crowd, `CW_VK_RECORD_CHUNK=512` | after | 75 s | clean | 3,845 |
+| title, all five controls at once | after | 42 s | clean | 767 |
+
+| part | default | control |
+|---|---|---|
+| Fence wait, a frame | 25.9 parks: 24.1 end at the 1 ms limit, 1.7 woken, 0.1 missed | 0 parks, the log says SPINS |
+| The same on the "before" build | about 630 parks that return at once, so it was spinning | |
+| Metal encoding, in a thread sample | all on MoltenVK's queue, none on `cw-draw` | all on `cw-draw` |
+| Frames in flight, in the log | 3 | 2 |
+| Chunk size, in the log | 2048 | 512 |
+| Vertex store mirror, in the log | off | 1024 MB |
+
+* Clean means 0 guest faults, 0 `no translated shader`, `truncated=0` and no freeze.
+* A frame captured at about the same moment shows the same scene before and after, in Case 2-1
+  (without the slot fix) and in the crowd level.
+* The slot fix is in use: 3,069 spare slots were taken in the crowd run.
+* No "refused a stale chunk claim" line appeared.
+* At 30 fps these runs say nothing about speed, about the crash that `af6f8ec` fixes, or about
+  the section 17 freeze.
+
+**Owed:** the uncapped speed runs against the "before" build, each control alone, a full Case 2-1
+run, a long idle at the title, a play session, continuing a game from a save, and any run on
+Linux or Windows.
