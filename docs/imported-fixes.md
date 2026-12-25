@@ -1620,6 +1620,19 @@ speed is measured.** It also means the race that `af6f8ec` closes is rarely met 
 * Clean means 0 guest faults, 0 `no translated shader`, `truncated=0` and no freeze.
 * A frame captured at about the same moment shows the same scene before and after, in Case 2-1
   (without the slot fix) and in the crowd level.
+* **Crowd level played automatically on both builds,** 145 s each, same settings, one run a side,
+  both clean:
+
+  | | before | after |
+  |---|---|---|
+  | Crowd draws, median | 3,440 | 3,460 |
+  | Parks that return at once, a frame | 593 | 0 |
+  | `pump cpu`, median | 4.82 ms a frame | 2.31 ms |
+  | GPU, crowd frames | 11.03 ms | 11.12 ms |
+  | Packet walk, crowd frames | 1.88 ms | 1.99 ms |
+
+  The encoding left that thread for MoltenVK's queue, so this is not half the total CPU. Another
+  build was compiling on the machine at times, and the cap hides any change in frame rate.
 * The slot fix is in use: 3,069 spare slots were taken in the crowd run.
 * No "refused a stale chunk claim" line appeared.
 * At 30 fps these runs say nothing about speed, about the crash that `af6f8ec` fixes, or about
