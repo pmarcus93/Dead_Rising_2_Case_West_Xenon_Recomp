@@ -4885,6 +4885,11 @@ struct FrameSlot
     Buffer wb;
     VkDeviceSize wbUsed = 0;
 };
+
+// The frame command buffer's reset off cw-draw; defined with the parallel-record state.
+void CbReset_Post(uint32_t slot);
+bool CbReset_SharedPool();
+
 // Two is the whole design: the CPU records one frame while the GPU executes one. Deeper
 // pipelining buys nothing here and costs a whole arena each — the GPU is 16.5 ms against
 // the CPU's 27.7, so one frame of overlap already hides all of it (§6ar).
@@ -4965,6 +4970,10 @@ struct Renderer
     VkPhysicalDeviceMemoryProperties memProps{};
 
     VkCommandPool cmdPool = VK_NULL_HANDLE;
+    // One pool PER FRAME SLOT for that slot's command buffer and nothing else, so the
+    // slot can be reset on `cw-cbreset` while `cw-draw` records from another pool (see
+    // CbReset_Post). Equal to `cmdPool` under CW_VK_SHARED_FRAME_POOL=1.
+    VkCommandPool framePool[kMaxFramesInFlight] = {};
     // The slot the frame currently being recorded belongs to, and that slot's command
     // buffer and fence hoisted out so the ~30 `R->cmd` call sites do not each have to
     // know the ring exists. Assigned in BeginFrame and nowhere else.
@@ -8299,12 +8308,18 @@ bool CreateDevice()
     // That keeps the two arms one binary and keeps `CW_VK_FRAMES_IN_FLIGHT=1` byte-for-
     // byte the old renderer: slot 0 only, submitted and immediately waited on.
     VkCommandBufferAllocateInfo cbi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
-    cbi.commandPool = R->cmdPool;
     cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbi.commandBufferCount = 1;
     VkFenceCreateInfo fi{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i)
     {
+        // Each slot's buffer from a pool of its own (CbReset_Post says why).
+        if (CbReset_SharedPool())
+            R->framePool[i] = R->cmdPool;
+        else
+            VK_CHECK(vkCreateCommandPool(R->device, &pci, nullptr, &R->framePool[i]),
+                     "vkCreateCommandPool (frame slot)");
+        cbi.commandPool = R->framePool[i];
         VK_CHECK(vkAllocateCommandBuffers(R->device, &cbi, &R->frames[i].cmd),
                  "vkAllocateCommandBuffers");
         VK_CHECK(vkCreateFence(R->device, &fi, nullptr, &R->frames[i].fence),
@@ -13404,6 +13419,179 @@ uint32_t g_prCbUsed[kMaxFramesInFlight][kPrMaxRecorders] = {};
 std::vector<std::unique_ptr<ParRecChunk>> g_prChunkPool[kMaxFramesInFlight];
 uint32_t g_prChunkUsed[kMaxFramesInFlight] = {};
 
+// ===================================================================================
+// THE FRAME COMMAND BUFFER'S RESET, OFF `cw-draw` (Case Zero 3a2fe71)
+// ===================================================================================
+// WHY. `BeginFrame` used to reset the slot's command buffer, and the parallel-record
+// pools of that slot, inline. Under MoltenVK a reset is not a pointer bump: it walks the
+// ~10k commands the frame recorded and returns each to its pool's per-type free list
+// (`MVKCommandBuffer::reset` -> `MVKCmd*::getTypePool`). In Case Zero, whose crowd draws
+// 10,000 times, it was 4.5% of the draw thread and moving it saved 0.24 ms a frame. This
+// game's crowd draws about 3,500 times, so expect less.
+//
+// THE CHANGE. After a slot's submit, the slot is POSTED to `cw-cbreset`. That thread
+// waits for the slot's fence (the GPU is done with it) and does the reset, so the buffer
+// is usually clean when `BeginFrame` reaches it. How early depends on the frames in flight:
+// up to two frames with three slots, one with two. With one slot there is no slack, and
+// `cw-draw` often resets inline or waits for the helper.
+//
+// OWNERSHIP, one atomic per slot. Both ways out of Posted are a CAS, so exactly one thread
+// ever resets a given submit's buffers; every other transition is a plain store by the
+// thread that owns the slot at that moment:
+//     kCbIdle    nothing posted (first use, CW_VK_NO_SUBMIT, or the control arm)
+//     kCbPosted  submitted and queued for the helper; nobody owns it yet
+//     kCbBusy    the helper claimed it and is waiting on the fence / resetting
+//     kCbDone    reset and clean
+// `BeginFrame` (on `cw-draw`): Done -> skip. Posted -> claim it itself and reset inline
+// (counted: the helper had not got to it). Busy -> wait for Done (counted); `cw-draw` has
+// already watched this fence signal at the swap, so the helper's wait returns at once and
+// the wait is only the reset itself. That last rule is also what keeps the fence legal:
+// `vkResetFences` needs external synchronization, and the next reset of this fence is at
+// this slot's next submit, after `BeginFrame` has seen the helper finish with it.
+//
+// POOLS. Vulkan requires the POOL to be externally synchronized for a reset, and
+// MoltenVK's command type pools live on the pool, so each frame slot's command buffer
+// now comes from a pool of its own (`R->framePool[slot]`), used by nothing else. The
+// parallel-record pools were already one per slot and recorder. Immediate submits
+// and texture upload slots stay on `R->cmdPool`, untouched.
+//
+// CW_VK_NO_ASYNC_CB_RESET=1 is the control arm: nothing is posted and `BeginFrame` resets
+// inline exactly as before, still from the per-slot pools, so the arm isolates the thread
+// and not the pool split. CW_VK_SHARED_FRAME_POOL=1 puts the frame buffers back on
+// `R->cmdPool` (it implies the control arm, since a helper reset would then race).
+enum : uint32_t { kCbIdle = 0, kCbPosted = 1, kCbBusy = 2, kCbDone = 3 };
+std::atomic<uint32_t> g_cbState[kMaxFramesInFlight] = {};
+
+bool CbReset_SharedPool()
+{
+    static const bool on = EnvOn("CW_VK_SHARED_FRAME_POOL");
+    return on;
+}
+
+bool CbReset_Async()
+{
+    static const bool on = !EnvOn("CW_VK_NO_ASYNC_CB_RESET") && !CbReset_SharedPool();
+    return on;
+}
+
+// The reset itself, identical whichever thread runs it: the slot's frame buffer and its
+// parallel-record pools (`g_prCbUsed` is cw-draw's bookkeeping and stays in BeginFrame).
+void CbReset_Do(uint32_t slot)
+{
+    vkResetCommandBuffer(R->frames[slot].cmd, 0);
+    for (uint32_t rec = 0; rec < kPrMaxRecorders; ++rec)
+        if (g_prPools[slot][rec])
+            vkResetCommandPool(R->device, g_prPools[slot][rec], 0);
+}
+
+std::mutex g_cbMx;
+std::condition_variable g_cbCv;       // the helper sleeps on it for posts
+std::condition_variable g_cbDoneCv;   // cw-draw sleeps on it for a Busy slot
+std::deque<uint32_t> g_cbQueue;
+
+void CbReset_Worker()
+{
+    ThreadBudget_NameSelf("cw-cbreset");
+    for (;;)
+    {
+        uint32_t slot;
+        {
+            std::unique_lock<std::mutex> lk(g_cbMx);
+            g_cbCv.wait(lk, [] { return !g_cbQueue.empty(); });
+            slot = g_cbQueue.front();
+            g_cbQueue.pop_front();
+        }
+        uint32_t expect = kCbPosted;
+        if (!g_cbState[slot].compare_exchange_strong(expect, kCbBusy,
+                                                     std::memory_order_acq_rel))
+            continue;   // cw-draw reached BeginFrame first and reset it inline
+        // A failed wait (device lost) must not reset a buffer the GPU may still hold:
+        // hand the slot back as Posted, so BeginFrame claims it and resets it after its
+        // own fence wait at the swap, exactly as before this thread existed.
+        if (vkWaitForFences(R->device, 1, &R->frames[slot].fence, VK_TRUE, UINT64_MAX) !=
+            VK_SUCCESS)
+        {
+            {
+                std::lock_guard<std::mutex> lk(g_cbMx);
+                g_cbState[slot].store(kCbPosted, std::memory_order_release);
+            }
+            g_cbDoneCv.notify_all();
+            continue;
+        }
+        CbReset_Do(slot);
+        {
+            std::lock_guard<std::mutex> lk(g_cbMx);
+            g_cbState[slot].store(kCbDone, std::memory_order_release);
+        }
+        g_cbDoneCv.notify_all();
+    }
+}
+
+// cw-draw, straight after a slot's vkQueueSubmit with that slot's fence.
+void CbReset_Post(uint32_t slot)
+{
+    if (!CbReset_Async())
+        return;
+    static std::once_flag started;
+    std::call_once(started, [] {
+        std::thread(CbReset_Worker).detach();
+        ThreadBudget_Note("cbreset", 1,
+                          "resets each frame slot's command buffers once its fence "
+                          "signals; blocked otherwise");
+    });
+    {
+        std::lock_guard<std::mutex> lk(g_cbMx);
+        g_cbState[slot].store(kCbPosted, std::memory_order_release);
+        g_cbQueue.push_back(slot);
+    }
+    g_cbCv.notify_one();
+}
+
+// cw-draw, in BeginFrame, after the swap has waited on this slot's fence. On return the
+// slot's buffers are reset and nobody else touches them until its next post.
+void CbReset_Prepare(uint32_t slot)
+{
+    bool waited = false;
+    for (;;)
+    {
+        uint32_t st = g_cbState[slot].load(std::memory_order_acquire);
+        if (st == kCbDone)
+        {
+            Count(waited ? "frame command buffer: waited for cw-cbreset to finish"
+                         : "frame command buffer: reset ahead on cw-cbreset");
+            break;
+        }
+        if (st == kCbPosted)
+        {
+            // Not claimed by the helper (or handed back after a failed fence wait):
+            // take it and reset inline. A lost CAS means the helper just took it.
+            if (!g_cbState[slot].compare_exchange_strong(st, kCbIdle,
+                                                         std::memory_order_acq_rel))
+                continue;
+            CbReset_Do(slot);
+            Count("frame command buffer: reset inline (helper had not claimed it)");
+            break;
+        }
+        if (st == kCbBusy)
+        {
+            // cw-draw already saw this fence signal at the swap, so this is only the
+            // reset itself.
+            std::unique_lock<std::mutex> lk(g_cbMx);
+            g_cbDoneCv.wait(lk, [slot] {
+                return g_cbState[slot].load(std::memory_order_acquire) != kCbBusy;
+            });
+            waited = true;
+            continue;
+        }
+        // Idle: nothing was posted for this slot.
+        CbReset_Do(slot);
+        Count(CbReset_Async() ? "frame command buffer: reset inline (nothing posted)"
+                              : "frame command buffer: reset inline (control arm)");
+        break;
+    }
+    g_cbState[slot].store(kCbIdle, std::memory_order_relaxed);
+}
+
 // The frame's chunk list and the worker protocol: the pump publishes at `queued`,
 // recorders claim by CAS on `claim`, completion is `done`. All reset at BeginFrame,
 // when no chunk can be outstanding (the previous submit waited for them all).
@@ -13974,7 +14162,9 @@ void BeginFrame()
 
     VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkResetCommandBuffer(R->cmd, 0);
+    // The reset of this slot's frame buffer AND its parallel-record pools: usually done
+    // already on `cw-cbreset`, inline otherwise (CbReset_Prepare).
+    CbReset_Prepare(R->frameSlot);
     vkBeginCommandBuffer(R->cmd, &bi);
     R->recording = true;
     R->rendering = false;
@@ -14150,8 +14340,7 @@ void BeginFrame()
         const uint32_t slot = R->frameSlot;
         for (uint32_t rec = 0; rec < kPrMaxRecorders; ++rec)
         {
-            if (g_prPools[slot][rec])
-                vkResetCommandPool(R->device, g_prPools[slot][rec], 0);
+            // The pool itself was reset at the top of BeginFrame (CbReset_Prepare).
             g_prCbUsed[slot][rec] = 0;
         }
         g_prChunkUsed[slot] = 0;
@@ -14542,6 +14731,7 @@ void SubmitFrame()
     vkResetFences(R->device, 1, &fs.fence);
     vkQueueSubmit(R->queue, 1, &si, fs.fence);
     fs.inFlight = true;
+    CbReset_Post(R->frameSlot);
 }
 
 // ===================================================================================
