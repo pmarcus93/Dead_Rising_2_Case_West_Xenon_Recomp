@@ -1641,3 +1641,48 @@ speed is measured.** It also means the race that `af6f8ec` closes is rarely met 
 **Owed:** the uncapped speed runs against the "before" build, each control alone, a full Case 2-1
 run, a long idle at the title, a play session, continuing a game from a save, and any run on
 Linux or Windows.
+
+## 24. The draw thread does less per frame (2026-12-25)
+
+From Case Zero Recomp Forward #4: `3a2fe71` and `0db0ebe`, each with its part of the review fix
+`86a4f85`. On for every platform, as there. (Sections 22 and 23 belong to the menu branches.)
+
+| part | what changes | control |
+|---|---|---|
+| Frame reset | A helper, `cw-cbreset`, resets a slot's command buffer and recording pools once its fence signals. Each slot has a command pool of its own | `CW_VK_NO_ASYNC_CB_RESET=1`; `CW_VK_SHARED_FRAME_POOL=1` also restores the one pool |
+| Replay progress | The draw thread publishes `g_tail` after a draw only every 4,096 dwords. Stores, interrupts, swaps and shader binds still publish at once | `CW_SPLIT_PUBLISH_EVERY=1` |
+
+* **Merge:** one conflict, the MetalFX block, which is not here. No guest address is involved.
+* **Left out:** `e746052`, a page filter that Case Zero measured as no gain. `5a9fae9`, a later change
+  to the same lines, separates the two threads' cache lines and stays with #33.
+* **Not from Case Zero:** the list in `cpu/thread_budget.cpp` now has a lock. Several threads add to
+  it during boot, and this change adds one more.
+* **The progress control is not store for store the old code:** both sides skip a repeated store of
+  the same value at the end of a batch.
+
+**The ownership rule** was compiled out of `vk_renderer.cpp` and run against a simulated GPU under
+the thread sanitizer: 20,000 frames each with 1, 2 and 3 slots, with and without failed waits. No
+early, missing or double reset, and no data race. Two copies broken on purpose both failed.
+
+**Runs.** M4 Pro, 30 fps cap, MSAA off, no sound, one run each. All clean: 0 guest faults, 0
+`no translated shader`, `truncated=0`, no freeze.
+
+| run | default | both controls |
+|---|---|---|
+| Crowd, 110 s: frames reset ahead by the helper | 3,383 of 3,386 | 0 |
+| `tail pub` a frame, samples at 2,500 draws or more | 3,663 | 6,075 |
+| `wspace` waits | 0 | 0 |
+| Packet walk, crowd frames | 1.77 ms | 1.84 ms |
+| GPU, crowd frames | 11.12 ms | 11.68 ms |
+
+* The three frames not reset ahead are the first use of each slot.
+* Capped, one run a side, with few `tail pub` samples: no speed claim.
+* Title with the validation layer, against the section 21 build: the same three messages on both,
+  the same number of times. The layer has to be found first: Homebrew's needs
+  `VK_LAYER_PATH=/opt/homebrew/share/vulkan/explicit_layer.d`, and without it the log says
+  `NOT INSTALLED`. Its messages go to standard output, not to the log.
+* The crowd level shows the same scene as the section 21 build at the same frame.
+* The first launch of a new build took 39 s to its first frame, the next one about 1 s.
+
+**Owed:** speed runs, a long play session (the helper resets sooner after the fence than before),
+Windows and Linux.
