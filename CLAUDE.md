@@ -671,8 +671,11 @@ Full detail and evidence in `docs/bootstrap-2026-08-15.md` §6.
 
 - No copyright/license headers in new files (user's own repo — ask before adding any).
 - **Commit proactively** — whenever a change is useful on its own or important
-  information was learned. End commit messages with:
-  `Co-Authored-By: Claude Opus 5 (1M context) <noreply@anthropic.com>`
+  information was learned.
+- **Commits follow [Conventional Commits](https://www.conventionalcommits.org/)**:
+  `type(scope): summary`, for example `fix(gpu): ...`, `perf(pump): ...`, `docs: ...`.
+- **Commits and pull requests carry no AI attribution** (no assistant `Co-Authored-By`
+  trailer, no "Generated with" line).
 - **Use plain `git commit`. Never pass `-c user.email` / `-c user.name`.** The repo's git
   config already holds the right identity (`wivi514 <wivi514@hotmail.com>`, the address
   the GitHub account uses); overriding it can only make it wrong. Doing so once cost a
