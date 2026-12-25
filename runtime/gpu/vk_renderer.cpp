@@ -24388,8 +24388,21 @@ bool InitCommon()
     // wins: one frame of overlap already covers a GPU shorter than the CPU, so 3 should
     // read as noise, and if it does not then the model of where the time goes is wrong
     // and that is worth knowing. Both are one binary, which is what makes the A/B legal.
+    //
+    // EXCEPT ON macOS, WHERE THREE IS THE DEFAULT (Case Zero 5f1de57). main.cpp lets
+    // MoltenVK encode submits on its own queue, so a frame is in flight for its encode AND
+    // its GPU time. In Case Zero, at 8,000 draws or more on an M4 Pro, that was longer than
+    // cz-draw's own frame, and with two slots it waited about 2.1 ms a frame on the fence;
+    // with three, 0 to 0.25 ms. Those are not Case West numbers (docs/imported-fixes.md
+    // section 21). The price is one more frame of latency. CW_VK_FRAMES_IN_FLIGHT=2 is the
+    // control; other platforms keep two, because their encode is not deferred.
+#if defined(__APPLE__)
+    constexpr uint32_t kDefaultFramesInFlight = 3;
+#else
+    constexpr uint32_t kDefaultFramesInFlight = 2;
+#endif
     static const char* fifEnv = Env("CW_VK_FRAMES_IN_FLIGHT");
-    R->framesInFlight = fifEnv ? uint32_t(strtoul(fifEnv, nullptr, 10)) : 2;
+    R->framesInFlight = fifEnv ? uint32_t(strtoul(fifEnv, nullptr, 10)) : kDefaultFramesInFlight;
     if (R->framesInFlight < 1)
         R->framesInFlight = 1;
     if (R->framesInFlight > kMaxFramesInFlight)
