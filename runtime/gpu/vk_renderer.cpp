@@ -4758,7 +4758,7 @@ struct RetiredImage
 // and CW_VK_ORDER_POISON still must fail it.
 //
 // CW_VK_PAR_RECORD=1 is the arm (OFF by default until its 3v3 exists — part 87 §3's
-// rule); CW_VK_RECORD_CHUNK=N sets the chunk size (default 512). Inert without
+// rule); CW_VK_RECORD_CHUNK=N sets the chunk size (default 512, 2048 on macOS). Inert without
 // workers, and refused (loudly) under CW_VK_NO_DRIVER_RECORD, whose measurement this
 // path would silently distort.
 struct DrawCapture
@@ -5336,7 +5336,17 @@ struct Renderer
     } bound;
     // --- parallel record (part 89; the block comment is at DrawCapture) -----------
     bool parRec = false;              // CW_VK_PAR_RECORD=1 and workers exist
-    uint32_t parRecChunk = 512;       // CW_VK_RECORD_CHUNK
+    // CW_VK_RECORD_CHUNK. 2048 ON macOS (Case Zero 0e5edc3): each chunk is its own
+    // dynamic-rendering instance, and MoltenVK pays a render-pass begin/end per instance.
+    // Case Zero measured GPU time 7.1-7.4 -> 6.8 ms on frames of 8,000 draws or more, with
+    // the frame median unchanged. A smaller crowd fills fewer chunks, so expect less here
+    // (docs/imported-fixes.md section 21). CW_VK_RECORD_CHUNK=512 is the control; other
+    // platforms keep 512, unmeasured there.
+#if defined(__APPLE__)
+    uint32_t parRecChunk = 2048;
+#else
+    uint32_t parRecChunk = 512;
+#endif
     bool capActive = false;           // the OPEN pass is being captured, not recorded
     uint32_t capPassInstances = 0;    // instances this pass has produced so far
     std::vector<DrawCapture> capBuf;  // the pump's accumulating chunk
