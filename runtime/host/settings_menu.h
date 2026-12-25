@@ -47,9 +47,9 @@ enum Button : uint32_t
 // Q / E = LB / RB. `vk` is a Windows virtual-key code, on every platform.
 uint32_t ButtonForKey(uint16_t vk);
 
-// What is printed on the pad for this button (kA, kB, kY, kLB, kRB). Xbox names only, the
-// ones the game's own prompts use here. The one place to change for another pad's names.
-const char* PadButtonName(uint32_t button);
+// What is printed on the pad where the Xbox pad has this button (kA, kB, kY, kLB, kRB).
+// PlayStation's shapes are characters of the font (host/ui_font.h).
+const char* PadButtonName(uint32_t button, CzPadLayout layout);
 
 enum class Tab : int { Display, Graphics, Game, Count };
 
@@ -66,6 +66,7 @@ struct Machine
 {
     bool inGame = false;         // the panel; false = the launcher
     bool padPrompts = false;     // name pad buttons rather than keys
+    CzPadLayout padLayout = CzPadLayout::Xbox;   // and whose: Host_PadLayout(), never Auto
     CzPadLayout padDetected = CzPadLayout::Auto; // the pad plugged in; Auto = none
     uint32_t screenW = 0, screenH = 0;                    // 0 = unknown
     std::vector<std::pair<uint32_t, uint32_t>> sizes;     // the Resolution row's list

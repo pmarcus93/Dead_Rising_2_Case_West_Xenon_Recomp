@@ -12,6 +12,7 @@
 
 #include "settings.h"
 #include "settings_menu.h"
+#include "ui_font.h"
 #include "ui_strings.h"
 
 #include <algorithm>
@@ -477,7 +478,33 @@ static void Mouse()
     Check(Press(kB, m, c).close, "launcher: B again quits");
     m.padPrompts = true;
     Check(Has(Look(Row::Resolution, Screen(2560, 1440, true), { Tab::Display, 0, 2560, 1440 }).help,
-              "ENTER") && std::string(PadButtonName(kA)) == "A", "a button is named by what was used last");
+              "ENTER"), "a button is named by what was used last");
+    // Every name, in full: these five are all the menus print.
+    const auto names = [](CzPadLayout l) {
+        std::string s;
+        for (const uint32_t b : { kA, kB, kY, kLB, kRB })
+            s += std::string(PadButtonName(b, l)) + " ";
+        return s;
+    };
+    const std::string shapes = std::string(kUiCross) + " " + kUiCircle + " " + kUiTriangle;
+    Check(names(CzPadLayout::Xbox) == "A B Y LB RB " &&
+              names(CzPadLayout::Nintendo) == "B A X L R " &&
+              names(CzPadLayout::PlayStation) == shapes + " L1 R1 ",
+          "a button is named by what the pad has in that place");
+    Check(UiGlyph(kUiCross[0]) && UiGlyph(kUiCircle[0]) && UiGlyph(kUiTriangle[0]),
+          "and the font draws PlayStation's shapes");
+    {
+        Machine pad = Screen(2560, 1440, true);
+        pad.padPrompts = true;
+        bool all = true;
+        for (const CzPadLayout l : { CzPadLayout::Xbox, CzPadLayout::PlayStation, CzPadLayout::Nintendo })
+        {
+            pad.padLayout = l;
+            const std::string help = Look(Row::Resolution, pad, { Tab::Display, 0, 2560, 1080 }).help;
+            all &= Has(help, (std::string(" ") + PadButtonName(kA, l) + " ").c_str());
+        }
+        Check(all, "the panel's apply line names the pad's own button");
+    }
     m.padPrompts = false;
     Check(Value(Row::PadLayout, m) == "AUTO", "controller layout: AUTO alone without a pad");
     m.padDetected = CzPadLayout::PlayStation;
@@ -570,12 +597,14 @@ static void Layout(const char* dump)
     for (const auto& lang : kLanguages)
         for (const std::string& file : { std::string(), wide })
             for (int variant = 0; variant < 16; ++variant)
+            for (int layout = 1; layout <= (variant & 2 ? 3 : 1); ++layout)
             {
                 Load(file + "language=" + std::to_string(lang.id) + "\n");
                 const bool inGame = variant & 1, pinned = variant & 4;
                 Machine m = Screen(3840, 2160, inGame);
                 m.padPrompts = variant & 2;
-                m.padDetected = variant & 2 ? CzPadLayout::PlayStation : CzPadLayout::Auto;
+                m.padLayout = CzPadLayout(layout);
+                m.padDetected = variant & 2 ? m.padLayout : CzPadLayout::Auto;
                 if (variant & 8)     // everything differs from what is running
                 {
                     m.runningW = inGame ? 2560 : 0;
@@ -601,6 +630,7 @@ static void Layout(const char* dump)
                         const std::string name = std::string(inGame ? "panel" : "launcher") +
                             "_" + lang.name + "_tab" + std::to_string(t) +
                             (i < 0 ? "_top" : "_row" + std::to_string(i)) + "_v" + std::to_string(variant) +
+                            (layout > 1 ? "_pad" + std::to_string(layout) : "") +
                             (file.empty() ? "" : "_wide");
                         if (inGame)
                             look(DrawPanel(m, c, 1280, 720), 1280, 720, name, i <= 0);
@@ -626,7 +656,7 @@ static void Layout(const char* dump)
                 for (size_t b = 0; b < boxes.size(); ++b)
                     look(DrawLauncher(m, {}, boxes[b]), kLauncherW, kLauncherH,
                          std::string("box_") + lang.name + "_" + std::to_string(b) +
-                             (m.padPrompts ? "_pad" : ""), !variant);
+                             (m.padPrompts ? "_pad" + std::to_string(layout) : ""), !variant);
             }
     for (const std::string& s : bad)
         std::printf("       %s\n", s.c_str());

@@ -1823,6 +1823,7 @@ SettingsMenu::Machine LauncherMachine(SDL_Window* win, bool pad)
 {
     SettingsMenu::Machine m;
     m.padPrompts = pad;
+    m.padLayout = Host_PadLayout();
     m.padDetected = CzPadLayout(g_detectedLayout.load(std::memory_order_relaxed));
     const int index = SDL_GetWindowDisplayIndex(win);
     SDL_DisplayMode mode{};
@@ -2148,6 +2149,7 @@ bool Host_RunLauncher(const std::string& xexPath)
             looked = ticks | 1;
         }
         machine.padPrompts = pad;
+        machine.padLayout = Host_PadLayout();
         machine.padDetected = CzPadLayout(g_detectedLayout.load(std::memory_order_relaxed));
         SettingsMenu::LauncherBox box = problem;
         if (installed && box.kind == SettingsMenu::LauncherBox::Install)
@@ -2896,6 +2898,7 @@ SettingsMenu::Machine Host_PanelMachine()
     SettingsMenu::Machine m;
     m.inGame = true;
     m.padPrompts = NativeKbm_LastInputIsPad();
+    m.padLayout = Host_PadLayout();
     m.padDetected = CzPadLayout(g_detectedLayout.load(std::memory_order_relaxed));
     Host_DisplaySize(&m.screenW, &m.screenH);
     {
