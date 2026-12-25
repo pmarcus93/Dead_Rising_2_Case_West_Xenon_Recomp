@@ -1392,16 +1392,18 @@ control's first, which had neither.
 | speed | arm | runs | froze or crashed |
 |---|---|---|---|
 | uncapped (about 120 fps) | v1.1.2 control | 6 | 4 |
+| uncapped, `tools/crowd_bench.py` (section 18) | v1.1.2 control | 9 | 5 |
 | uncapped | new build, `CW_RING_WPTR_MIRROR=1` | 3 | 1 |
 | uncapped | new build, default | 4 | 0 |
 | `CW_FPS_CAP=30` | new build, `CW_RING_WPTR_MIRROR=1` | 4 | 0 |
 | `CW_FPS_CAP=30` | new build, default | 4 | 0 |
 
-* The five failures: four freezes (about 117, 38, 82 and 64 s after launch) and one guest null
-  read in `sub_82812410` while opening DebugJump. All three freezes that had the ring trace on
-  read `truncated=1`; every full-length traced run read 0. The null read had `truncated=0`,
+* The ten failures: nine freezes (38 to 117 s after launch) and one guest null read in
+  `sub_82812410` while opening DebugJump. Of the eight freezes that had the ring trace on,
+  seven read `truncated` above 0 and ONE READ 0, so a clean counter does not rule a freeze
+  out. Every full-length traced run read 0. The null read had `truncated=0`,
   happened once, and is not shown to have this cause.
-* The arms are not separated: 5 failures in 9 uncapped runs against 0 in 4 is about a 1 in 10
+* The arms are not separated: 10 failures in 18 uncapped runs against 0 in 4 is about a 1 in 15
   result by chance. Two uncapped runs of each arm lasted only 100 s and would miss a late
   freeze. The run counts also mix two routes to the level (a fixed title wait, and `WAITJUMP`).
 * The 30 fps cap says nothing about the fix, because the old behaviour did not fail under it.
@@ -1413,3 +1415,41 @@ PM4 oracles (there are no captures on this Mac). `vd.h` still calls the choice b
 words free, which holds only on x86. If a default run ever freezes with `truncated=1`, look
 next at the opposite direction: the read pointer and fence words are published with plain
 stores, with no release barrier on arm64.
+
+## §18: Case Zero's crowd bench, with a Case West route (2026-12-25)
+
+| | |
+|---|---|
+| **Source** | Case Zero Recomp Forward `tools/crowd_bench.py`: `65c7f27`, `bc9860d` (#25), `599d45a`, `5a208ce` (#32), `2e22bd8`; and `tools/title_bench.py` as at `5afe659` (`e36b02c`, #24, and later), for five helpers |
+| **Method** | Both files are new here, so there was nothing to merge: Case Zero's end state, renamed, then adapted. `title_bench.py` is a rename only. It needs `CW_PACING_LOG` and does not run here yet |
+| **Route** | AutoChuck (DebugJump, RIGHT x4), from `tools/cw_autochuck_soak.sh`, with the fixed 21 s title wait replaced by a held F2 and `WAITJUMP`. No save needed. Case Zero's recorded route does not exist here |
+| **Isolation** | One `CW_SAVE_DIR` per run, for saves and settings. The real settings file kept its hash over every run |
+| **Ready and frozen** | v1.1.2 logs no "world loaded" line, so the peak draws on the `[fps]` lines decide (2,000 needed before the first camera move; about 3,700 seen). No `[fps]` line for 12 s, or for 7 s at the end, is a freeze and gets no score |
+
+**What is scored, and why it differs.** Case Zero scores the median of the whole soak. Here the
+camera sweeps and the level's AI wanders, so that median is mostly quiet views. Only frames of
+2,500 draws or more are scored, and they must be at least 10% of the soak. Measured on four
+saved uncapped runs (two of v1.1.2, two of the section 17 build): 27-29% of the soak, median
+3,394-3,463 draws. A title-screen run has 0%.
+
+**On the unmodified v1.1.2 binary** (M4 Pro, windowed, 1600x900 setting, Metal HUD on, FIFO):
+
+| set | scored | froze | crowd draws | GPU ms | packet walk ms | frame ms, mean |
+|---|---|---|---|---|---|---|
+| a | 2 | 1 | 3,532 / 3,529 | 6.81 / 6.72 | 1.28 / 1.27 | 8.33 / 8.35 |
+| b | 1 | 2 | 3,550 | 7.39 | 1.42 | 10.19 |
+| c | 1 | 2 | 3,588 | 7.27 | 1.36 | 9.52 |
+
+* **The noise is not small.** Across the four scored runs the crowd is the same within 2%, but
+  GPU time spans 0.67 ms (10%) and the packet walk 0.15 ms. Within set a it was 0.09 ms. Set b
+  ran beside other work; set c did not, and why it was slower is not known. Until it is, treat
+  a GPU difference under about 0.7 ms as nothing.
+* No set reached three scored runs, because v1.1.2 froze in five of nine.
+* These frame times are paced by the display. `compare` says so. A headless run
+  (`CW_NO_WINDOW=1`) has not been tried with this bench.
+* **Refusals shown to work:** a title-screen run is `INVALID`, exit 1; the five freezes are
+  `FAILED`; a stand-in that stops 10 s before the end is `FAILED`.
+
+**Left out:** the iPad mode, the `full` route, `CZ_DEBUG_FLAGS`, `CZ_SETTINGS_FILE`,
+`CZ_STATE_TRACE` and the pacing graph, none of which exist here. `tile-once` is kept but cannot
+score until `CW_PM4_TILE_ONCE` is ported. Windows and Linux have not been run.
