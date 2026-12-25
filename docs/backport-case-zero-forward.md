@@ -20,7 +20,7 @@ Nothing is ported yet: this is the plan, with the checks that were run to write 
 | Register hazard census, all groups | H1 in 8 functions (same number as Case Zero), **H2: 2, H3: 2** (Case Zero had 0 and 0) | The register work needs its own solution here, see story 3.1 |
 | macOS idle freeze (`e9e0766`) | The same mirror read is in `runtime/gpu/vd.cpp`, twice | Case West on Apple Silicon has the bug |
 
-Evidence, local only: `_bmad-output/backport-evidence/` (merge script and table, recompiler log,
+Evidence, kept locally and not in this repository (merge script and table, recompiler log,
 hazard log, pull request list).
 
 | Case Zero | role | Case West |
@@ -28,7 +28,7 @@ hazard log, pull request list).
 | `0x8284CA80` | D3D display setup (`refresh_rate_sync.cpp`) | `0x825BFEE8` |
 | `0x82841878` | swap scheduler, named in the late-frame release | `0x825BE690` |
 | `0x828455C0` | ring kick, hooked by the pump wake | `0x825B6418` |
-| `0x82845698` | write-pointer store site | `0x825B64F0` |
+| `0x82845698` | write-pointer store site | `0x825B6614` (mirror `0x825B6608`), in `sub_825B6418`; not `0x825B64F0`, the loop before it |
 | `0x82810270` / `0x8280FDD8` | memset / memcpy | `0x8282EC40` / `0x8282E8F8` |
 | `0x82991EA0` | setjmp-shaped context save | `0x829979F0` |
 
