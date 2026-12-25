@@ -92,10 +92,12 @@ game folder at any time without losing progress.
   completable start to finish.
 - **60 fps** (the engine's own pacing, surfaced) — the original 30 fps stays
   available as a setting, along with higher caps.
-- **A graphics menu inside the game's own options** (Help & Options → Visuals):
-  resolution — which **applies live, without a restart** — display mode, vsync,
-  shadow quality, MSAA (off / 2x / 4x, next launch), frame cap, field of view
-  and mouse sensitivity. The launcher carries the same rows.
+- **One settings menu, in the launcher and inside the game's own options** (Help &
+  Options → Visuals), for keyboard, mouse or controller: resolution (which **applies
+  live, without a restart**), display mode, vsync, frame cap, field of view, shadow
+  quality, shadow bias, MSAA (off / 2x / 4x, next launch), zombie detail, mouse
+  sensitivity and subtitle language (next launch). A line under the list says what the
+  selected row does, and R or the pad's Y puts it back to its default.
 - **Ultrawide support** — the resolution row lists your monitor's own modes, so
   a 21:9 display can pick e.g. 3440×1440 and the game renders true widescreen,
   and **culls to that width too**, so scenery at the far edges does not pop in
@@ -107,11 +109,12 @@ game folder at any time without losing progress.
   pre-warm plus background pipeline building, so even a first session plays
   smoothly instead of hitching the first time it sees something new.
 - **The launcher works on a controller as well as a keyboard** — D-pad or left
-  stick to move, A to select, START to play, B to quit — and lists the 21:9 and
-  16:10 sizes alongside the 16:9 ones.
-- **Subtitle language from the launcher** — English, French, Italian, Spanish,
-  Japanese or Korean, the six the game ships. It is read once at boot, so pick
-  it before pressing PLAY.
+  stick to move and change, LB and RB for the tabs, A or START to play, B twice to
+  quit. It lists the 21:9 and 16:10 sizes your screen can show alongside the 16:9
+  ones.
+- **Subtitle language**: English, French, Italian, Spanish, Japanese or Korean, the
+  six the game ships. It is read once at boot, so pick it before pressing PLAY; a
+  change made in the game applies at the next launch.
 - **Real Xbox 360 audio** (XMA) through ffmpeg — music, speech, effects, and
   the console's hardware loop behaviour.
 - **Built for long sessions**: texture memory recycles over a full playthrough

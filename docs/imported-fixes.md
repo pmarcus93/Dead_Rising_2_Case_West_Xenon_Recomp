@@ -1642,6 +1642,93 @@ speed is measured.** It also means the race that `af6f8ec` closes is rarely met 
 run, a long idle at the title, a play session, continuing a game from a save, and any run on
 Linux or Windows.
 
+---
+
+## 22. One settings menu for the launcher and the game (2026-12-25)
+
+| | |
+|---|---|
+| **Source** | Case Zero `ced4abe` and the menu fixes after it, read at `5afe659` |
+| **Guest addresses** | None added or changed. The panel still opens from this game's own "Visuals" hook in `cpu/pc_options_cw.cpp` |
+| **Settings file** | Same keys, same ranges, same defaults. Looking at a menu does not write it |
+| **Status** | Built, and checked without a window. **Neither menu has been opened on a screen yet** |
+
+| change | source |
+|---|---|
+| The 5x7 font is its own file, and "(" is a parenthesis again | `f0d4abb` |
+| Only user 0 drives the panel, so a held key is one press | `36af6c3` |
+| The launcher and the first-run window fill a high-DPI window | `1c02da2`, `441e316` |
+| The panel and the F4 menu are centred on screens taller than 16:9 | `e8412cc`, part of `30414c4` |
+| The shared menu | `ced4abe`, `640dcb8`, `30414c4`, `6e3d2b7`, `8f3335e`, `d74aee8`, `6c030ae`, `c0613df`, `062c67a` |
+| The press that closes the panel stays out of the game, and the left stick steers it | `e512ed6`, `5069340`, `9f236e7` |
+
+**The rows.** Both menus have all eleven.
+
+| tab | row | values | launcher before | panel before |
+|---|---|---|---|---|
+| Display | RESOLUTION | sizes that fit the screen | 11 fixed sizes and the screen's own, unfiltered | the display's modes |
+| | DISPLAY MODE | window, borderless, fullscreen | same | same |
+| | VSYNC | off, on | same | same |
+| | FRAME CAP | off, 30, 60, 90, 120, 240, 480 | off, 30, 60, 120 | same |
+| | FIELD OF VIEW | -10 to +30 by 1 | 0 to +20 by 5 | same |
+| Graphics | SHADOWS | low, medium, high | same | same |
+| | SHADOW BIAS | 0.25 to 1.00 by 0.25 | none | same |
+| | MSAA | off, 2x, 4x (next launch) | same | same |
+| | ZOMBIE DETAIL | 0.5 to 5.0 by 0.5 | none | same |
+| Game | MOUSE SENSITIVITY | 1 to 10 | none | same |
+| | SUBTITLES | six languages (next launch in game) | same | none |
+
+**What players will notice besides the look.** PLAY without an installed game stays in the
+launcher and says how to install. Enter plays from any row. A pad's B asks once before it quits
+the launcher. SHADOWS stops at its ends, it used to go round. X still applies a resolution, and
+Enter now does too.
+
+**Where this differs from Case Zero.**
+
+* **A saved size larger than the screen** runs at 1280x720 here, and the row says so. Case Zero
+  runs it at the screen's own size, which is a change to the renderer and not taken.
+  `Settings_FitInternalRes` holds the menu's copy of the rule and says where the other one is.
+  The file keeps the saved size.
+* **Screen sizes are the desktop's own units,** points on a Mac, because this renderer compares
+  the saved size with that number. The Mac's own display modes stay in the list, as before.
+* **FRAME CAP** keeps this port's fixed list. Case Zero's depends on the screen's refresh rate.
+* **DISPLAY MODE** keeps three modes on a Mac. Case Zero has two there.
+* **Held keys.** A key that went down in the panel also stops sending repeats to the game after
+  the panel closes. Case Zero has no such guard.
+* **The install text** gives this game's size, 1.2 GB, and only says to drop the file, because
+  there is no file picker here.
+
+**Left out, and where a later import joins.**
+
+| left out | seam |
+|---|---|
+| MetalFX, brightness, world detail, intro logos, performance panel (F6) | A value in `Row`, a line in each switch of `settings_menu.cpp`, two strings |
+| Controller layout, PlayStation and Nintendo names | `PadButtonName` in `settings_menu.cpp` |
+| Caps from the screen's refresh rate | `kCaps` in `settings_menu.cpp` |
+| Two display modes on a Mac | `Settings_DisplayModeCount` and `Settings_DisplayModeName` |
+| Guided install, folder drop, file picker | `install` in `Host_RunLauncher` keeps this port's package drop |
+| Build label in the launcher's heading, the "could not start" message box, opening on the display under the pointer | `DrawLauncher`, `Host_RunLauncher` |
+
+**Controls.** `CW_NO_PC_OPTIONS=1` opens the shipped screen. `CW_LAUNCHER_PAD_TEST` also takes X,
+Y, LB, RB, `MOVE:x:y`, `CLICK:x:y`, `WHEEL:n` and `DROP:path`. A row whose variable is set shows
+LOCKED and names it.
+
+**Checks run** (Apple Silicon Mac, `RelWithDebInfo`):
+
+* `cw_runtime --smoke`: exit 0.
+* `settings_menu_test`: 0 failed. It lays out 3,264 pictures: every tab and row, both menus, all
+  six languages (Japanese and Korean show English, as before), keys and pad, every tag. It loads
+  an old file with retired and unknown keys, finds every value kept, opens both menus on every
+  row, and finds the file's bytes and date unchanged.
+* The test can fail. Five planted faults were each caught: a line too long in French, a cap of 90
+  read as 60, a menu that saves when it opens, a field of view that wraps, and a launcher window
+  38 lines too short.
+* The pictures of each tab were looked at, for both menus.
+
+**Owed:** both menus on a real screen, with keyboard, mouse and pad; live resolution, VSync and
+frame cap from the panel; dropping a package; a 16:10 screen; Windows and Linux builds. The
+commits of this section were built together, not one by one.
+
 ## 24. The draw thread does less per frame (2026-12-25)
 
 From Case Zero Recomp Forward #4: `3a2fe71` and `0db0ebe`, each with its part of the review fix
