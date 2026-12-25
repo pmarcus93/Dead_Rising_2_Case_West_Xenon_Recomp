@@ -1399,6 +1399,8 @@ control's first, which had neither.
 | `CW_FPS_CAP=30` | new build, `CW_RING_WPTR_MIRROR=1` | 4 | 0 |
 | `CW_FPS_CAP=30` | new build, default | 4 | 0 |
 
+* With no window v1.1.2 did worse, 5 freezes in 6 runs. The new build has not been run that way,
+  so those runs are not in the counts below. See `docs/baseline-v1.1.2-macos.md`.
 * The ten failures: nine freezes (38 to 117 s after launch) and one guest null read in
   `sub_82812410` while opening DebugJump. Of the eight freezes that had the ring trace on,
   seven read `truncated` above 0 and ONE READ 0, so a clean counter does not rule a freeze
