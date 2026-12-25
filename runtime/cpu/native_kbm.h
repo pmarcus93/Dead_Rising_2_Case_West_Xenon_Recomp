@@ -53,6 +53,8 @@ void NativeKbm_MoveKeys(uint32_t wasdMask);
 // chips, by swapping the decoded glyph texels in guest memory (the renderer's
 // content guard re-uploads). Cheap when the device is unchanged.
 void NativeKbm_NoteDeviceInput(bool pad);
+// Whether the last real input was the pad's, for the settings panel's button names.
+bool NativeKbm_LastInputIsPad();
 
 // Synthetic pad-button bits for the PC-options panel pump (imports.cpp): the
 // guest Visuals screen is driven by pad-0 BUTTON bits, which the reduced merge

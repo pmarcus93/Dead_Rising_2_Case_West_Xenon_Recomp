@@ -576,7 +576,7 @@ int main(int argc, char** argv)
         {
             ContentSetRootFromGameDir(HostPaths::Game().string());
             Settings_Load((ContentSettingsDir() / "cw_settings.txt").string());
-            if (!Host_RunLauncher())
+            if (!Host_RunLauncher(xexPath))
                 return 0; // the player closed the launcher: a quit, not an error
         }
     }

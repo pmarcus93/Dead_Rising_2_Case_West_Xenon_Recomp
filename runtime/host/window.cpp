@@ -155,7 +155,7 @@ bool Host_WindowActive() { return false; }
 bool Host_ProgressBegin(const char*) { return false; }
 void Host_ProgressUpdate(const char*, float) {}
 void Host_ProgressEnd() {}
-bool Host_RunLauncher() { return true; }
+bool Host_RunLauncher(const std::string&) { return true; }
 void Host_DiagVideo()
 {
     fprintf(stderr, "[diag] sdl: built with -DCW_WINDOW=OFF — no SDL in this binary\n");
@@ -176,7 +176,7 @@ bool Host_VulkanCreateSurface(void*, uint64_t*) { return false; }
 void Host_VulkanDrawableSize(uint32_t* w, uint32_t* h) { if (w) *w = 0; if (h) *h = 0; }
 void Host_ShowRendererFailure(const char*) {}
 bool Host_DisplaySize(uint32_t* w, uint32_t* h) { if (w) *w = 0; if (h) *h = 0; return false; }
-int Host_DisplayModeList(uint32_t*, int) { return 0; }
+SettingsMenu::Machine Host_PanelMachine() { SettingsMenu::Machine m; m.inGame = true; return m; }
 
 #else
 
@@ -210,11 +210,14 @@ int Host_DisplayModeList(uint32_t*, int) { return 0; }
 #include "../kernel/xlive_overlay_glue.h"
 #include "png_icon.h"
 #include "settings.h"
+#include "settings_menu.h"
 #include "ui_font.h"
 #include "ui_strings.h"
 #include "../cpu/native_kbm.h"
+#include "first_run.h"
 #include "stfs_extract.h"
 #include <filesystem>
+#include <fstream>
 
 #if defined(__APPLE__)
 // The window's CAMetalLayer, made on the main thread at window creation; the renderer
@@ -313,14 +316,46 @@ void PublishDrawableSize()
 // treat unknown as "no clamp".
 std::atomic<uint32_t> g_displayW{ 0 }, g_displayH{ 0 };
 
-// The display's MODE LIST (part 60, operator revision 3): every distinct WxH the
-// display reports that the renderer can honestly produce (Settings_ValidInternalRes)
-// and that fits the desktop, ascending — what the Resolution row offers, the way a
-// game's own menu mirrors the monitor's list. Guarded by its own mutex because the
-// window thread rewrites it on monitor drags while the guest thread's panel input
-// reads it.
+// The sizes the panel's Resolution row offers (UsableSizes). Guarded by its own mutex
+// because the window thread rewrites it on monitor drags while the guest thread's panel
+// input reads it.
 std::mutex g_displayModesMutex;
 std::vector<std::pair<uint32_t, uint32_t>> g_displayModes;
+
+// THE RESOLUTION ROW'S LIST, for both menus, ascending: every size that fits on this
+// screen and that the renderer can produce (Settings_ValidInternalRes: no odd widths,
+// nothing under 720 lines or narrower than 16:10). In the desktop's own units, which on
+// macOS are points: the renderer compares a saved size with the same number at boot, and
+// runs a larger one at 1280x720.
+//
+// The familiar sizes (kStandardRes) are always in it, because the internal resolution is
+// only what the game renders at: no display mode is ever switched to it. The launcher used
+// to offer such a ladder alone and unfiltered, so a 1080p laptop was offered 3840x2160,
+// and the panel the display's modes alone, so a size picked in one could be missing from
+// the other.
+std::vector<std::pair<uint32_t, uint32_t>> UsableSizes(int index, uint32_t screenW,
+                                                       uint32_t screenH)
+{
+    std::vector<std::pair<uint32_t, uint32_t>> sizes;
+    auto add = [&](uint32_t w, uint32_t h) {
+        if (Settings_ValidInternalRes(w, h) && (!screenW || (w <= screenW && h <= screenH)) &&
+            std::find(sizes.begin(), sizes.end(), std::make_pair(w, h)) == sizes.end())
+            sizes.emplace_back(w, h);
+    };
+    for (int i = 0; i < kStandardResCount; ++i)
+        add(kStandardRes[i][0], kStandardRes[i][1]);
+    add(screenW, screenH);
+    for (int i = 0, n = index < 0 ? 0 : SDL_GetNumDisplayModes(index); i < n; ++i)
+    {
+        SDL_DisplayMode m{};
+        if (SDL_GetDisplayMode(index, i, &m) == 0 && m.w > 0 && m.h > 0)
+            add(uint32_t(m.w), uint32_t(m.h));
+    }
+    std::sort(sizes.begin(), sizes.end(), [](const auto& a, const auto& b) {
+        return a.second != b.second ? a.second < b.second : a.first < b.first;
+    });
+    return sizes;
+}
 
 void PublishDisplaySize()
 {
@@ -337,36 +372,11 @@ void PublishDisplaySize()
         fprintf(stderr, "[host] display %d is %dx%d — the settings panel clamps its "
                         "resolution list to this\n", index, mode.w, mode.h);
 
-    // The mode list, refreshed whenever the desktop size changed (first publish
-    // included). SDL reports one entry per (size, refresh, format); the menu wants
-    // distinct sizes, so dedupe. Modes the renderer cannot express (odd widths,
-    // sub-720 heights, narrower than 16:10 — the 4:3 and 5:4 legacy modes; 16:10
-    // itself is narrow mode since part 108) are
-    // filtered here so the panel never offers a row it cannot honor.
+    // The size list, refreshed whenever the desktop size changed (first publish included).
     if (ow != uint32_t(mode.w) || oh != uint32_t(mode.h))
     {
-        std::vector<std::pair<uint32_t, uint32_t>> modes;
-        const int n = SDL_GetNumDisplayModes(index);
-        for (int i = 0; i < n; ++i)
-        {
-            SDL_DisplayMode m{};
-            if (SDL_GetDisplayMode(index, i, &m) != 0 || m.w <= 0 || m.h <= 0)
-                continue;
-            const uint32_t w = uint32_t(m.w), h = uint32_t(m.h);
-            if (!Settings_ValidInternalRes(w, h))
-                continue;
-            if (w > uint32_t(mode.w) || h > uint32_t(mode.h))
-                continue;
-            if (std::find(modes.begin(), modes.end(), std::make_pair(w, h)) ==
-                modes.end())
-                modes.emplace_back(w, h);
-        }
-        std::sort(modes.begin(), modes.end(),
-                  [](const auto& a, const auto& b) {
-                      return a.second != b.second ? a.second < b.second
-                                                  : a.first < b.first;
-                  });
-        fprintf(stderr, "[host] display %d offers %zu usable modes:", index,
+        auto modes = UsableSizes(index, uint32_t(mode.w), uint32_t(mode.h));
+        fprintf(stderr, "[host] display %d offers %zu usable sizes:", index,
                 modes.size());
         for (const auto& [w, h] : modes)
             fprintf(stderr, " %ux%u", w, h);
@@ -639,175 +649,12 @@ constexpr int kDefaultWidth = 1280, kDefaultHeight = 720;
 // until an operator reports that the menu "looks different in the other mode". So the
 // LAYOUT is here, once, and it emits rectangles to whatever wants them; the two backends
 // are a `SDL_RenderFillRect` and a memory fill, and neither knows anything about menus.
-// THE SETTINGS PANEL (part 60) — same one-layout-two-backends contract as the
-// debug overlay below, same rect sink, so it works identically in the readback
-// and swapchain present arms. Drawn over the game's own Help & Options hub: the
-// shipped PC options screen is a shell (its input, focus and exit handshake were
-// compiled out of the 360 XEX), so the menu is HOST property end to end — drawn
-// here, driven from the pad seam in cpu/pc_options.cpp, persisted by settings.cpp.
-template <typename Rect>
-void EmitSettingsOverlay(int w, int h, Rect&& rect)
-{
-    const int panelW = 640, panelH = 540;   // 540: ten rows since WORLD DETAIL was removed;
-                                            // 500 at nine — ZOMBIE DETAIL
-                                            // (Case Zero 5cb3781, imported 2026-10-14;
-                                            // +40 a row — this port has no EXPOSURE row);
-                                            // was 460 at eight rows — MSAA joined in part
-                                            // 108; the MOUSE CAMERA toggle is retired
-                                            // (always on); MOUSE SENS stays (part 64
-                                            // had merged the RT tiers INTO the shadow
-                                            // row)
-    const int panelX = (w - panelW) / 2, panelY = (h - panelH) / 2 - 30;
-    if (panelW <= 0 || panelH <= 0)
-        return;
-    rect(panelX, panelY, panelW, panelH, 20, 22, 26, 235);
-    rect(panelX, panelY, panelW, 2, 200, 170, 60, 255);
-    rect(panelX, panelY + panelH - 2, panelW, 2, 200, 170, 60, 255);
-    rect(panelX, panelY, 2, panelH, 200, 170, 60, 255);
-    rect(panelX + panelW - 2, panelY, 2, panelH, 200, 170, 60, 255);
-
-    auto text = [&](int tx, int ty, const std::string& str, int scale,
-                    uint8_t r, uint8_t g, uint8_t b) {
-        for (char c : str)
-        {
-            if (const char* bits = UiGlyph(c))
-                for (int row = 0; row < 7; ++row)
-                    for (int col = 0; col < 5; ++col)
-                        if (bits[row * 5 + col] == '1')
-                            rect(tx + col * scale, ty + row * scale, scale, scale,
-                                 r, g, b, 255);
-            tx += 6 * scale;
-        }
-    };
-
-    text(panelX + 20, panelY + 16, UiText(UiStr::PcSettings), 3, 245, 235, 200);
-    // The hint line follows the ACTIVE input path: with the native keyboard on,
-    // the panel is driven by arrows/Enter/Esc/X (NativeKbm_PanelButtons) and the
-    // words say so — "B CLOSE" on a keyboard screen was the operator's report.
-    text(panelX + 20, panelY + 46,
-         NativeKbm_Active() ? UiText(UiStr::PanelHintKeyboard)
-                            : UiText(UiStr::PanelHintPad),
-         2, 160, 160, 170);
-
-    // Labels and value names in the game's subtitle language (ui_strings.h).
-    const char* kModeNames[] = { UiText(UiStr::Window), UiText(UiStr::Borderless),
-                                 UiText(UiStr::Fullscreen) };
-    const char* kOnOff[] = { UiText(UiStr::Off), UiText(UiStr::On) };
-    const uint32_t scale = Settings_RenderScale();
-    // The Resolution row shows the PENDING value when one exists (stepped but not
-    // yet applied — part 91's apply-button flow), starred so "shown" and "running"
-    // cannot be confused; otherwise the persisted internal resolution.
-    char resName[26];
-    bool resPending = false;
-    {
-        uint32_t rw = 0, rh = 0, pw = 0, ph = 0;
-        Settings_InternalRes(rw, rh);
-        Settings_PendingInternalRes(pw, ph);
-        resPending = pw && (pw != rw || ph != rh);
-        if (resPending)
-            snprintf(resName, sizeof resName, "%u X %u *", pw, ph);
-        else
-            snprintf(resName, sizeof resName, "%u X %u", rw, rh);
-    }
-    // The frame cap's display name. Values come from the validated set in
-    // settings.cpp, so the fallback only fires on a hand-edited file mid-run.
-    char capName[16];
-    snprintf(capName, sizeof capName, "%s", UiText(UiStr::Off));
-    if (const int cap = Settings_FpsCap(); cap > 0)
-        snprintf(capName, sizeof capName, "%d", cap);
-    // The FOV row shows "OG" at 0 — the plan's language for "exactly the game's own
-    // camera" — and a signed degree adjustment otherwise. Applies LIVE.
-    char fovName[8] = "OG";
-    if (const int fov = Settings_Fov(); fov != 0)
-        snprintf(fovName, sizeof fovName, "%+d", fov);
-    // ONE SHADOW ROW (part 64, operator's revision): the raster tiers and the RT
-    // tiers are values of the SAME setting, because selecting an RT value REPLACES
-    // the normal shadow rather than adding to it — "normal shadow would be removed
-    // to be replaced by the RT shadow if a rt settings is selected". Two rows
-    // implied you could have both, which is what the first build actually did.
-    //
-    // On a device without ray query the RT values are not offered at all: the row
-    // stops at HIGH and the footer says why. Better than showing values that
-    // refuse to move (the gamma-slider rule) when the whole class is unavailable.
-    const char* kShadowRow[] = { UiText(UiStr::Low),   UiText(UiStr::Medium),
-                                 UiText(UiStr::High),  UiText(UiStr::RtLow),
-                                 UiText(UiStr::RtMedium), UiText(UiStr::RtHigh) };
-    // WHEN THE RT RUNGS ARE NOT OFFERED, SHOW THE RASTER TIER, not the stored RT one.
-    // `Settings_ShadowRow()` reports `2 + rtShadows` whenever a saved `cw_settings.txt`
-    // carries a non-zero RT tier, so a file written while the rungs existed would print
-    // "RT MEDIUM" on a ladder that only goes to HIGH — and the first press would jump to
-    // an unrelated value. This was already reachable before part 71 parked the feature,
-    // on any device without ray query; parking it just made it the common case. The
-    // stored value is not touched, so unparking restores the player's choice.
-    const int shadowRow =
-        VkRenderer_RtAvailable() ? Settings_ShadowRow() : Settings_ShadowTier();
-    // The mouse pair (part 91): the census found no PC input in the package, so
-    // the mouse is host-made (window.cpp's ReadKeyboard) and these are its knobs.
-    char sensName[4];
-    snprintf(sensName, sizeof sensName, "%d", Settings_MouseSens());
-    // MSAA (part 108): the persisted setting, starred while it differs from the
-    // sample count THIS run renders with — it applies at the next launch, and the
-    // star is what keeps "shown" and "running" apart, as the resolution row's does.
-    const int msaaSet = Settings_Msaa();
-    const int msaaRun = VkRenderer_MsaaSamples();
-    const bool msaaPending = msaaRun && (msaaSet ? msaaSet : 1) != msaaRun;
-    char msaaName[8];
-    snprintf(msaaName, sizeof msaaName, "%s%s",
-             msaaSet == 0 ? UiText(UiStr::Off) : msaaSet == 2 ? "2X" : "4X",
-             msaaPending ? " *" : "");
-    // ZOMBIE DETAIL (Case Zero 5cb3781): the crowd LOD scale, 1.0 = the title's own.
-    char crowdName[8];
-    snprintf(crowdName, sizeof crowdName, "%.1f", double(Settings_CrowdLodX10()) * 0.1);
-    // SHADOW BIAS (Case Zero b6bf4fe): the scale on the title's cascade depth bias, 1.00 = the
-    // title's own.
-    char biasName[8];
-    snprintf(biasName, sizeof biasName, "%.2f", double(Settings_ShadowBiasX100()) * 0.01);
-    const char* rows[10][2] = {
-        { UiText(UiStr::Resolution), resName },
-        { UiText(UiStr::DisplayMode), kModeNames[int(Settings_DisplayMode()) % 3] },
-        { UiText(UiStr::VSync), kOnOff[Settings_VSync() ? 1 : 0] },
-        { UiText(UiStr::Shadow), kShadowRow[shadowRow % 3] },
-        { UiText(UiStr::Msaa), msaaName },
-        { UiText(UiStr::FrameCap), capName },
-        { UiText(UiStr::FieldOfView), fovName },
-        { UiText(UiStr::MouseSens), sensName },
-        { UiText(UiStr::ZombieDetail), crowdName },
-        { UiText(UiStr::ShadowBias), biasName },
-    };
-    const int sel = Settings_OverlaySelection();
-    for (int i = 0; i < 10; ++i)
-    {
-        const int y = panelY + 86 + i * 40;
-        if (i == sel)
-            rect(panelX + 12, y - 6, panelW - 24, 30, 70, 55, 20, 255);
-        text(panelX + 28, y, rows[i][0], 2, i == sel ? 255 : 200,
-             i == sel ? 240 : 200, i == sel ? 180 : 205);
-        std::string value = std::string("< ") + rows[i][1] + " >";
-        text(panelX + panelW - 28 - int(value.size()) * 12, y, value, 2,
-             i == sel ? 255 : 190, i == sel ? 240 : 210, i == sel ? 120 : 210);
-    }
-    // The Shadow row is LIVE as of part 60 (the renderer re-reads the tier each
-    // frame), but the tier scales are floored at the title's own 1280x720 base — so
-    // at render scale 1 every tier is 1x and the row is honestly inert, which the
-    // footer says rather than letting a dead row pretend (the gamma-slider rule).
-    // A dead rung must say WHY it is dead, and the two reasons need different words:
-    // a device without ray query cannot be fixed by the user, a missing shader variant
-    // cache is one build command away (tools/patch_rt_shadow_hlsl.py).
-    const int rtWhy = VkRenderer_RtUnavailableReason();
-    // The footer leads with the pending-apply hint when one exists — the one moment
-    // the player needs telling what X does — and the resolution note otherwise says
-    // LIVE, because it is (part 91: applied at the frame boundary on the X press).
-    text(panelX + 20, panelY + panelH - 30,
-         resPending  ? UiText(UiStr::FooterApplyResolution)
-         : msaaPending ? UiText(UiStr::FooterMsaaNextLaunch)
-         : rtWhy == 3  ? UiText(UiStr::FooterRtOff)
-         : rtWhy == 1  ? UiText(UiStr::FooterNoRayQuery)
-         : rtWhy == 2  ? UiText(UiStr::FooterNoRtCache)
-         : (scale > 1  ? UiText(UiStr::FooterShadowLive)
-                       : UiText(UiStr::FooterShadowInert)),
-         2, resPending ? 255 : 150, resPending ? 220 : 140, resPending ? 120 : 120);
-}
-
+// THE SETTINGS PANEL (part 60) goes through the same rect sink, so it works in the readback
+// and swapchain present arms alike. Drawn over the game's own Help & Options hub: the
+// shipped PC options screen is a shell (its input, focus and exit handshake were compiled
+// out of the 360 XEX), so the menu is HOST property end to end: laid out by
+// host/settings_menu_draw.cpp, driven from the pad seam in cpu/pc_options_cw.cpp, persisted
+// by settings.cpp.
 template <typename Rect>
 void EmitDebugOverlay(int w, int h, Rect&& rect)   // rect(x,y,w,h,r,g,b,a)
 {
@@ -817,7 +664,10 @@ void EmitDebugOverlay(int w, int h, Rect&& rect)   // rect(x,y,w,h,r,g,b,a)
         // The settings panel BORROWS this whole path — emit, both backends, the
         // swapchain blit — instead of duplicating it. Debug menu and settings
         // panel are never wanted at once; if both are up, settings wins.
-        EmitSettingsOverlay(w, h, rect);
+        const SettingsMenu::Picture p =
+            SettingsMenu::DrawPanel(Host_PanelMachine(), SettingsMenu::PanelCursor(), w, h);
+        for (const SettingsMenu::Fill& f : p.fills)
+            rect(f.x, f.y, f.w, f.h, f.r, f.g, f.b, f.a);
         return;
     }
     const int panelX = 24, panelY = 24;
@@ -1140,6 +990,15 @@ uint16_t ScancodeToVk(SDL_Scancode sc)
     }
 }
 
+// The same for the menus, which name their letter keys on screen (Q, E, R, X): the letter
+// PRINTED on the key where the layout has one, so Q is Q on a French keyboard, and the
+// key's place where it does not (Cyrillic, Greek). The game's own keys stay by place.
+uint16_t MenuVk(const SDL_Keysym& k)
+{
+    return k.sym >= SDLK_a && k.sym <= SDLK_z ? uint16_t(0x41 + (k.sym - SDLK_a))
+                                              : ScancodeToVk(k.scancode);
+}
+
 // One SDL key event into the native path (part 92): the WASD level mask always
 // tracks reality (a release must land even if a panel opened mid-hold), the
 // keystroke QUEUE is gated on focus and on the overlays owning the keyboard.
@@ -1166,7 +1025,9 @@ void NativeKbmKeyEvent(const SDL_KeyboardEvent& e, bool down)
         return;
     // panel levels track EVERY event (releases must land even when the gates
     // below suppress the game-facing push — the stuck-ENTER lesson)
-    NativeKbm_PanelKeyLevel(vk, down);
+    NativeKbm_PanelKeyLevel(MenuVk(e.keysym), down);
+    if (down && Settings_OverlayVisible())
+        NativeKbm_NoteDeviceInput(false);
     if (!g_keyboardFocus ||
         g_debugOverlayVisible.load(std::memory_order_acquire) ||
         Settings_OverlayVisible() || CwOverlay_Open())
@@ -1230,7 +1091,11 @@ HostPadState ReadKeyboard()
         // While the host overlay owns the keyboard, do not also hand its navigation
         // presses to the game as controller-2 input. The XenonLive overlay owns
         // it the same way while it is open.
-        if (g_debugOverlayVisible.load(std::memory_order_acquire) || CwOverlay_Open())
+        // The settings panel too: its keys arrive through NativeKbm_PanelButtons, and
+        // the merge below would add a second meaning to them (E is the pad's X there,
+        // which applies a resolution, and Q its Y, which resets a row).
+        if (g_debugOverlayVisible.load(std::memory_order_acquire) || CwOverlay_Open() ||
+            Settings_OverlayVisible())
             return s;
 
         // Part 92: with the NATIVE keyboard live — key bindings spliced into
@@ -1248,10 +1113,8 @@ HostPadState ReadKeyboard()
         // CLAMPED here and hands the unclamped remainder to the native layer,
         // which adds it after the title's own publish — that is what keeps the
         // DR2-PC no-ceiling feel without re-introducing the race.
-        // EXCEPTION: while the host settings panel is up the full v1 merge
-        // comes back for the panel's lifetime (the panel zeroes what the guest
-        // sees anyway). CW_NO_NATIVE_KBM=1 keeps the full v1 merge always.
-        if (NativeKbm_Active() && !Settings_OverlayVisible())
+        // CW_NO_NATIVE_KBM=1 keeps the full v1 merge always.
+        if (NativeKbm_Active())
         {
             s.thumbLX = KeyAxis(keys, SDL_SCANCODE_A, SDL_SCANCODE_D);
             s.thumbLY = KeyAxis(keys, SDL_SCANCODE_S, SDL_SCANCODE_W);
@@ -1886,47 +1749,120 @@ void Host_ProgressEnd()
 // the same StfsExtract the automatic first run uses.
 namespace
 {
-// The resolutions the launcher cycles through: the common 16:9 ladder plus the
-// 16:10 sizes (part 108: the Steam Deck's 1280x800 and the desktop 16:10 modes),
-// filtered by the same validity rule the settings system enforces. The display's own
-// size is appended when it is not already present, so "native" is always reachable.
-// Ordered by HEIGHT then width, so pressing right walks steadily up and the two
-// entries that share a height sit together. The 21:9 rungs (2560x1080, 3440x1440,
-// 3840x1600) were missing until part 108: an ultrawide owner saw exactly one 21:9
-// option, their desktop's own size, appended at the END of the list by the rule below —
-// and only while the desktop happened to be at it. Wide mode has shipped since part 60
-// and the aspect is derived from the resolution, so a 21:9 row IS how a player turns it
-// on; the launcher was hiding the feature. The in-game panel never had this problem
-// because it enumerates the display's real modes instead of a fixed table.
-const uint32_t kLauncherRes[][2] = {
-    { 1280, 720 },  { 1280, 800 },  { 1600, 900 },
-    { 1920, 1080 }, { 2560, 1080 },
-    { 1920, 1200 },
-    { 2560, 1440 }, { 3440, 1440 },
-    { 2560, 1600 }, { 3840, 1600 },
-    { 3840, 2160 },
-};
-
-void LauncherText(SDL_Renderer* r, int tx, int ty, const std::string& str, int scale,
-                  uint8_t cr, uint8_t cg, uint8_t cb)
+// SDL's file names are UTF-8 on every system; on Windows a plain char string is not.
+std::filesystem::path FromUtf8(const char* s)
 {
-    SDL_SetRenderDrawColor(r, cr, cg, cb, 255);
-    for (char c : str)
+    return std::filesystem::path(reinterpret_cast<const char8_t*>(s));
+}
+
+void PaintLauncher(SDL_Window* win, SDL_Renderer* ren, const SettingsMenu::Picture& p)
+{
+    // Every time, because a move to another display changes it.
+    FitRendererToCanvas(ren, SettingsMenu::kLauncherW, SettingsMenu::kLauncherH);
+    for (const SettingsMenu::Fill& f : p.fills)
     {
-        if (const char* bits = UiGlyph(c))
-            for (int row = 0; row < 7; ++row)
-                for (int col = 0; col < 5; ++col)
-                    if (bits[row * 5 + col] == '1')
-                    {
-                        SDL_Rect px{tx + col * scale, ty + row * scale, scale, scale};
-                        SDL_RenderFillRect(r, &px);
-                    }
-        tx += 6 * scale;
+        SDL_SetRenderDrawColor(ren, f.r, f.g, f.b, f.a);
+        const SDL_Rect r{ f.x, f.y, f.w, f.h };
+        SDL_RenderFillRect(ren, &r);
     }
+    SDL_RenderPresent(ren);
+}
+
+// The launcher's screen: which sizes fit on it.
+SettingsMenu::Machine LauncherMachine(SDL_Window* win, bool pad)
+{
+    SettingsMenu::Machine m;
+    m.padPrompts = pad;
+    const int index = SDL_GetWindowDisplayIndex(win);
+    SDL_DisplayMode mode{};
+    if (index >= 0 && SDL_GetDesktopDisplayMode(index, &mode) == 0 && mode.w > 0 && mode.h > 0)
+    {
+        m.screenW = uint32_t(mode.w);
+        m.screenH = uint32_t(mode.h);
+    }
+    m.sizes = UsableSizes(index, m.screenW, m.screenH);
+    return m;
+}
+
+// One CW_LAUNCHER_PAD_TEST input, pushed as the events its device would send. A press
+// carries its release, and a stick its return to centre.
+bool PushLauncherTestInput(SDL_Window* win, const std::string& in)
+{
+    static const struct { const char* name; uint8_t button; } kButtons[] = {
+        { "UP", SDL_CONTROLLER_BUTTON_DPAD_UP },
+        { "DOWN", SDL_CONTROLLER_BUTTON_DPAD_DOWN },
+        { "LEFT", SDL_CONTROLLER_BUTTON_DPAD_LEFT },
+        { "RIGHT", SDL_CONTROLLER_BUTTON_DPAD_RIGHT },
+        { "A", SDL_CONTROLLER_BUTTON_A },
+        { "B", SDL_CONTROLLER_BUTTON_B },
+        { "X", SDL_CONTROLLER_BUTTON_X },
+        { "Y", SDL_CONTROLLER_BUTTON_Y },
+        { "LB", SDL_CONTROLLER_BUTTON_LEFTSHOULDER },
+        { "RB", SDL_CONTROLLER_BUTTON_RIGHTSHOULDER },
+        { "START", SDL_CONTROLLER_BUTTON_START },
+    };
+    static const struct { const char* name; uint8_t axis; int16_t v; } kAxes[] = {
+        { "LSUP", SDL_CONTROLLER_AXIS_LEFTY, -32000 },
+        { "LSDOWN", SDL_CONTROLLER_AXIS_LEFTY, 32000 },
+        { "LSLEFT", SDL_CONTROLLER_AXIS_LEFTX, -32000 },
+        { "LSRIGHT", SDL_CONTROLLER_AXIS_LEFTX, 32000 },
+    };
+    SDL_Event e{};
+    for (const auto& b : kButtons)
+        if (in == b.name)
+        {
+            e.type = SDL_CONTROLLERBUTTONDOWN;
+            e.cbutton.button = b.button;
+            SDL_PushEvent(&e);
+            e.type = SDL_CONTROLLERBUTTONUP;
+            return SDL_PushEvent(&e) >= 0;
+        }
+    for (const auto& a : kAxes)
+        if (in == a.name)
+        {
+            e.type = SDL_CONTROLLERAXISMOTION;
+            e.caxis.axis = a.axis;
+            e.caxis.value = a.v;
+            SDL_PushEvent(&e);
+            e.caxis.value = 0;
+            return SDL_PushEvent(&e) >= 0;
+        }
+    int x = 0, y = 0, ww = 0, wh = 0;
+    SDL_GetWindowSize(win, &ww, &wh);
+    if (sscanf(in.c_str(), "WHEEL:%d", &y) == 1)
+    {
+        e.type = SDL_MOUSEWHEEL;     // at the real pointer, as a real notch is
+        e.wheel.y = y;
+        return SDL_PushEvent(&e) >= 0;
+    }
+    if (in.rfind("DROP:", 0) == 0)
+    {
+        e.type = SDL_DROPFILE;
+        e.drop.file = SDL_strdup(in.c_str() + 5);
+        return SDL_PushEvent(&e) >= 0;
+    }
+    const bool click = sscanf(in.c_str(), "CLICK:%d:%d", &x, &y) == 2;
+    if (!click && sscanf(in.c_str(), "MOVE:%d:%d", &x, &y) != 2)
+        return false;
+    x = x * ww / SettingsMenu::kLauncherW;
+    y = y * wh / SettingsMenu::kLauncherH;
+    e.type = SDL_MOUSEMOTION;
+    e.motion.x = x;
+    e.motion.y = y;
+    SDL_PushEvent(&e);
+    if (click)
+    {
+        e = {};
+        e.type = SDL_MOUSEBUTTONDOWN;
+        e.button.button = SDL_BUTTON_LEFT;
+        e.button.x = x;
+        e.button.y = y;
+    }
+    return !click || SDL_PushEvent(&e) >= 0;
 }
 } // namespace
 
-bool Host_RunLauncher()
+bool Host_RunLauncher(const std::string& xexPath)
 {
     if (getenv("CW_NO_WINDOW"))
         return true;
@@ -1951,19 +1887,12 @@ bool Host_RunLauncher()
                         "continuing without the launcher\n", drv);
         return true;
     }
-    // 458 tall, and the arithmetic is the launcher's own layout, not a guess: the rows
-    // start at y=96 and step 34, the drop-hint footer sits at 96 + rows*34 + 14 and the
-    // control hint 22 below it, so NINE rows need 96 + 306 + 14 + 22 + 20 = 458. (The
-    // sibling's is 492 because it has a tenth row, SKIP INTRO LOGOS, which this port
-    // has not imported.) It was 420 here, sized for the SEVEN rows this launcher had
-    // before MSAA and SUBTITLES were added — so the drop hint was drawn at y=416 in a
-    // 420-tall window and the line telling a new player where to put their game file
-    // was CLIPPED. Grow this whenever a row is added; the formula above says by how much.
-    constexpr int kLauncherW = 720, kLauncherH = 458;
-    const float opened = SmallWindowScale(0, kLauncherW, kLauncherH);   // opens on display 0
+    const float opened = SmallWindowScale(0, SettingsMenu::kLauncherW,   // opens on display 0
+                                          SettingsMenu::kLauncherH);
     SDL_Window* win = SDL_CreateWindow("Dead Rising 2: Case West",
                                        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                       int(kLauncherW * opened), int(kLauncherH * opened),
+                                       int(SettingsMenu::kLauncherW * opened),
+                                       int(SettingsMenu::kLauncherH * opened),
                                        SDL_WINDOW_ALLOW_HIGHDPI);
     if (!win)
         return true;
@@ -1998,33 +1927,16 @@ bool Host_RunLauncher()
         fprintf(stderr, "[launcher] no controller subsystem (%s) — keyboard only\n",
                 SDL_GetError());
 
-    // The left stick's last committed direction per axis (-1/0/+1), for the
-    // edge-trigger in the loop; a stick reports continuously and this is what turns
-    // that into presses.
-    int stickX = 0, stickY = 0;
-    int lastSaid = -1;              // the row the pad test last reported
-    std::string lastValue;          // and that row's value, so a CHANGE is visible
-    // A pad press becomes the key it stands for and re-enters the queue. SDL_PushEvent
-    // copies the event, so the local is fine; a full queue is the only failure and
-    // losing a menu press to it is harmless.
-    auto PadKey = [](SDL_Keycode k) {
-        SDL_Event k1{};
-        k1.type = SDL_KEYDOWN;
-        k1.key.state = SDL_PRESSED;
-        k1.key.keysym.sym = k;
-        k1.key.keysym.scancode = SDL_GetScancodeFromKey(k);
-        SDL_PushEvent(&k1);
-    };
-
-    // THE PAD'S POSITIVE CONTROL (part 108). A menu nobody here can press a button on
-    // is a menu nobody here can prove works, and the machine that needs this feature
-    // most is the one machine this project does not own. CW_LAUNCHER_PAD_TEST is a
-    // comma list of pad inputs — DOWN UP LEFT RIGHT A B START, and LSDOWN/LSUP/
-    // LSLEFT/LSRIGHT for the left stick — pushed as real SDL controller events, one
-    // per loop turn, with the selected row and its value printed after each. It
-    // exercises the SAME event cases a physical pad delivers, so a mapping that is
-    // wrong here is wrong on a Deck. It never fires unless the variable is set, and it
-    // ends with the launcher still waiting for a human.
+    // THE POSITIVE CONTROL (part 108). A menu nobody here can press a button on is a menu
+    // nobody here can prove works. CW_LAUNCHER_PAD_TEST is a comma list of inputs — DOWN UP
+    // LEFT RIGHT A B X Y LB RB START, LSDOWN/LSUP/LSLEFT/LSRIGHT for the left stick, and
+    // MOVE:x:y / CLICK:x:y / WHEEL:n for the mouse, in the 720x496 layout's pixels, and
+    // DROP:path for a dropped file — pushed as real SDL events, one per loop turn, with the
+    // selected row and its value printed after each. It exercises the SAME event cases a
+    // physical device delivers, so a mapping that is wrong here is wrong on a Deck. It never
+    // fires unless the variable is set, and it ends with the launcher still waiting for a
+    // human.
+    bool testing = false;
     std::vector<std::string> padTest;
     if (const char* t = getenv("CW_LAUNCHER_PAD_TEST"))
     {
@@ -2042,35 +1954,119 @@ bool Host_RunLauncher()
             else
                 cur += *c;
         }
+        testing = true;
         std::reverse(padTest.begin(), padTest.end());   // pop_back() walks it in order
-        fprintf(stderr, "[launcher] CW_LAUNCHER_PAD_TEST: %zu synthetic pad inputs\n",
+        fprintf(stderr, "[launcher] CW_LAUNCHER_PAD_TEST: %zu synthetic inputs\n",
                 padTest.size());
     }
 
-    // The dropped-package install writes its progress into THIS window; declared
-    // before the loop so the drop handler below can call it.
-    auto drawProgress = [&](const std::string& line, float f) {
-        FitRendererToCanvas(ren, kLauncherW, kLauncherH);
-        SDL_SetRenderDrawColor(ren, 20, 22, 26, 255);
-        SDL_RenderClear(ren);
-        LauncherText(ren, 24, 24, UiText(UiStr::Installing), 3, 245, 235, 200);
-        LauncherText(ren, 24, 80, line, 2, 160, 160, 170);
-        const int bx = 24, by = 130, bw = 720 - 48, bh = 22;
-        SDL_SetRenderDrawColor(ren, 70, 70, 80, 255);
-        SDL_Rect frame{bx, by, bw, bh};
-        SDL_RenderFillRect(ren, &frame);
-        SDL_SetRenderDrawColor(ren, 200, 170, 60, 255);
-        SDL_Rect fill{bx + 2, by + 2, int((bw - 4) * (f < 0 ? 0 : f > 1 ? 1 : f)), bh - 4};
-        if (fill.w > 0)
-            SDL_RenderFillRect(ren, &fill);
-        SDL_RenderPresent(ren);
-        SDL_PumpEvents();
-        SDL_FlushEvents(SDL_FIRSTEVENT, SDL_LASTEVENT);
+    // PLAY works when the game is unpacked, or when a package is waiting where the boot
+    // unpacks it by itself (main.cpp). It used to quit the launcher whatever was there, and
+    // a player without the game saw the window close and nothing else.
+    auto gameReady = [&] {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(xexPath, ec))
+            return true;
+        const char* off = getenv("CW_NO_STFS_EXTRACT");
+        return !(off && *off && *off != '0') &&
+               std::filesystem::path(xexPath) == HostPaths::GameXex() &&
+               FirstRun::FoundPackage(nullptr);
     };
 
-    int sel = 0;
-    std::string notice;
+    SettingsMenu::LauncherBox problem;      // why the last install failed
+    problem.kind = SettingsMenu::LauncherBox::Install;   // = no problem to show
+    SettingsMenu::Cursor cur;
+    SettingsMenu::Machine machine;
+    SettingsMenu::Repeater keys;
+    SettingsMenu::Picture picture;
+    uint32_t keyHeld = 0, padHeld = 0, stickHeld = 0;
+    bool pad = g_controller != nullptr;     // which buttons the hints name
+    bool installed = gameReady();
+    uint32_t looked = 0;                    // when the screen was last asked about
+    float lastScale = 0.0f;                 // and how big a window it wants
+    std::string lastSaid;
     bool play = false, quit = false;
+
+    // Progress goes into the big box of this same window, 30 times a second at most: a
+    // present can wait for a refresh.
+    uint32_t drawn = 0;
+    auto drawProgress = [&](const std::string& line, float f) {
+        SDL_PumpEvents();
+        // Keys pressed while it works do nothing, then or later: an impatient Enter must
+        // not start the game. A close is kept, and honoured when the install is done.
+        SDL_FlushEvents(SDL_KEYDOWN, SDL_KEYUP);
+        SDL_FlushEvents(SDL_MOUSEMOTION, SDL_MOUSEWHEEL);
+        SDL_FlushEvents(SDL_CONTROLLERAXISMOTION, SDL_CONTROLLERBUTTONUP);
+        keyHeld = padHeld = stickHeld = 0;
+        if (drawn && SDL_GetTicks() - drawn < 33 && f < 1.0f)
+            return;
+        drawn = SDL_GetTicks();
+        SettingsMenu::LauncherBox busy;
+        busy.kind = SettingsMenu::LauncherBox::Busy;
+        busy.title = UiText(UiStr::Installing);
+        busy.line = line;
+        busy.progress = f;
+        PaintLauncher(win, ren, SettingsMenu::DrawLauncher(machine, cur, busy));
+    };
+    auto failed = [&](UiStr title, const std::string& line, const std::string& line2) {
+        // The box holds 54 characters a line; an error from the system can be longer.
+        problem.kind = SettingsMenu::LauncherBox::Problem;
+        problem.title = UiText(title);
+        problem.line = line.substr(0, 54);
+        problem.line2 = line2.substr(0, 54);
+        fprintf(stderr, "[launcher] %s: %s %s\n", problem.title.c_str(), line.c_str(),
+                line2.c_str());
+    };
+    // A dropped package file. It is copied into assets/package first (the layout's
+    // contract: your package, kept, so the game can always be re-extracted).
+    auto install = [&](const std::filesystem::path& given) {
+        // Identity first, size second — the same two questions first_run asks.
+        char magic[5] = {};
+        std::ifstream(given, std::ios::binary).read(magic, 4);
+        const std::string m = magic;
+        if (m != "LIVE" && m != "CON " && m != "PIRS")
+            return failed(UiStr::NotAPackage, UiText(UiStr::InstallHow), "");
+        drawProgress(UiText(UiStr::CopyingPackage), 0.0f);
+        std::error_code ec;
+        const auto dir = HostPaths::Package() / "dropped";
+        std::filesystem::create_directories(dir, ec);
+        const auto kept = dir / given.filename();
+        std::filesystem::copy_file(given, kept,
+                                   std::filesystem::copy_options::overwrite_existing, ec);
+        if (ec)
+            return failed(UiStr::CouldNotCopy, ec.message(), UiText(UiStr::InstallSize));
+        std::string err;
+        const bool ok = StfsExtract::Extract(kept, HostPaths::Game(), err,
+            [&](uint64_t done, uint64_t total) {
+                char l[64];
+                snprintf(l, sizeof l, UiText(UiStr::Unpacking), unsigned(done >> 20),
+                         unsigned(total >> 20));
+                drawProgress(l, total ? float(double(done) / double(total)) : 1.f);
+            });
+        installed = gameReady();
+        if (!ok)
+            return failed(UiStr::InstallFailed, err, "");
+        problem.kind = SettingsMenu::LauncherBox::Install;
+        fprintf(stderr, "[launcher] installed\n");
+    };
+    auto act = [&](const SettingsMenu::Outcome& o) {
+        if (o.close)
+            quit = true;
+        if (o.primary && installed && problem.kind == SettingsMenu::LauncherBox::Install)
+            play = true;
+        // An error has been read once another button is pressed: back to PLAY, or to how to
+        // install when there is no game yet.
+        problem.kind = SettingsMenu::LauncherBox::Install;
+    };
+    // Window pixels to the layout's.
+    auto pointAt = [&](int x, int y, SettingsMenu::Action& a) {
+        int ww = 0, wh = 0;
+        SDL_GetWindowSize(win, &ww, &wh);
+        return ww > 0 && wh > 0 &&
+               SettingsMenu::Hit(picture, x * SettingsMenu::kLauncherW / ww,
+                                 y * SettingsMenu::kLauncherH / wh, a);
+    };
+
     {
         static const char* kNames[] = { "", "English", "", "", "French", "Spanish",
                                         "Italian" };
@@ -2080,343 +2076,156 @@ bool Host_RunLauncher()
     }
     while (!play && !quit)
     {
-        // ---- state read fresh every frame, through the same API the game uses ----
-        const bool installed = std::filesystem::is_regular_file(HostPaths::GameXex());
-        uint32_t rw = 0, rh = 0;
-        Settings_InternalRes(rw, rh);
-        char resBuf[32];
-        snprintf(resBuf, sizeof resBuf, "%ux%u", rw, rh);
-        char fpsBuf[16];
-        snprintf(fpsBuf, sizeof fpsBuf, "%d", Settings_FpsCap());
-        char fovBuf[16];
-        snprintf(fovBuf, sizeof fovBuf, "+%d", Settings_Fov());
-        // Every label and value name comes from ui_strings.h in the SUBTITLES
-        // row's language, read each frame so stepping that row re-labels the
-        // launcher at once. (The language NAMES themselves stay in their own
-        // language, as a language picker should.)
-        const char* kShadowNames[] = { UiText(UiStr::Low), UiText(UiStr::Medium),
-                                       UiText(UiStr::High) };
-        const char* kMsaaNames[] = { UiText(UiStr::Off), "2X", "4X" };
-        const int msaaIdx = Settings_Msaa() == 0 ? 0 : Settings_Msaa() == 2 ? 1 : 2;
-        const char* kDispNames[] = { UiText(UiStr::Window), UiText(UiStr::Borderless),
-                                     UiText(UiStr::Fullscreen) };
-        const char* kOnOff[] = { UiText(UiStr::Off), UiText(UiStr::On) };
-        // The six Xbox language IDs whose prose banks the disc carries, in the order
-        // MEASURED ON THIS IMAGE (part 11: one CW_LANGUAGE=N + CW_FILE_TRACE=1 boot
-        // per N=1..8 — each ID opens exactly its own str_XX.bcs, once, at file #40;
-        // 3=de and 8=zh fall back to en, so they are not offered). ASCII names — this
-        // 5x7 font has no accents or CJK; the in-GAME text is what gets localized.
-        static const int   kLangIds[]   = { 1, 4, 6, 5, 2, 7 };
-        static const char* kLangNames[] = { "ENGLISH", "FRANCAIS", "ITALIANO",
-                                            "ESPANOL", "JAPANESE", "KOREAN" };
-        int langIdx = 0;
-        for (int i = 0; i < 6; ++i)
-            if (kLangIds[i] == Settings_Language())
-                langIdx = i;
-        struct Row { const char* label; std::string value; };
-        const Row rows[] = {
-            { UiText(UiStr::Play), installed ? "" : UiText(UiStr::NotInstalledYet) },
-            { UiText(UiStr::DisplayMode), kDispNames[int(Settings_DisplayMode()) % 3] },
-            { UiText(UiStr::Resolution), resBuf },
-            { UiText(UiStr::VSync), kOnOff[Settings_VSync() ? 1 : 0] },
-            { UiText(UiStr::Shadows), kShadowNames[Settings_ShadowTier() % 3] },
-            { UiText(UiStr::Msaa), kMsaaNames[msaaIdx] },
-            { UiText(UiStr::FpsCap), Settings_FpsCap() ? fpsBuf : UiText(UiStr::Off) },
-            { UiText(UiStr::Fov), Settings_Fov() ? fovBuf : UiText(UiStr::Default) },
-            { UiText(UiStr::Subtitles), kLangNames[langIdx] },
-        };
-        constexpr int kRows = int(sizeof(rows) / sizeof(rows[0]));
-
-        // ---- draw ----
-        // Scaled every time, because a move to another display changes it.
-        FitRendererToCanvas(ren, kLauncherW, kLauncherH);
-        SDL_SetRenderDrawColor(ren, 20, 22, 26, 255);
-        SDL_RenderClear(ren);
-        LauncherText(ren, 24, 20, "DEAD RISING 2 - CASE WEST", 3, 245, 235, 200);
-        LauncherText(ren, 24, 52, UiText(UiStr::LauncherHint), 2, 130, 130, 140);
-        for (int i = 0; i < kRows; ++i)
+        // Asked about once a second (the package search is not free), so dragging the window
+        // to another monitor re-labels the rows.
+        const uint32_t ticks = SDL_GetTicks();
+        if (!looked || ticks - looked > 1000)
         {
-            const int y = 96 + i * 34;
-            if (i == sel)
+            machine = LauncherMachine(win, pad);
+            installed = gameReady();
+            const float scale = SmallWindowScale(SDL_GetWindowDisplayIndex(win),
+                                                 SettingsMenu::kLauncherW,
+                                                 SettingsMenu::kLauncherH);
+            const int w = int(SettingsMenu::kLauncherW * scale);
+            const int h = int(SettingsMenu::kLauncherH * scale);
+            int ww = 0, wh = 0;
+            SDL_GetWindowSize(win, &ww, &wh);
+            if (scale != lastScale && (ww != w || wh != h))
+                SDL_SetWindowSize(win, w, h);
+            lastScale = scale;
+            looked = ticks | 1;
+        }
+        machine.padPrompts = pad;
+        SettingsMenu::LauncherBox box = problem;
+        if (installed && box.kind == SettingsMenu::LauncherBox::Install)
+            box.kind = SettingsMenu::LauncherBox::Play;
+        picture = SettingsMenu::DrawLauncher(machine, cur, box);
+        PaintLauncher(win, ren, picture);
+
+        // ---- the scripted input, if armed ----
+        if (testing && !SDL_HasEvents(SDL_FIRSTEVENT, SDL_LASTEVENT))
+        {
+            // Where the selection is and what the row reads AFTER the previous input
+            // landed — the line that makes the test a measurement rather than a run that
+            // did not crash.
+            const auto row = SettingsMenu::Selected(machine, cur);
+            const auto view = SettingsMenu::Look(row, machine, cur);
+            static const char* kBox[] = { "PLAY", "INSTALL", "PROBLEM", "BUSY" };
+            const std::string now = std::string(kBox[int(box.kind)]) + " tab " +
+                                    std::to_string(int(cur.tab)) + " row " +
+                                    std::to_string(cur.row) + " " +
+                                    SettingsMenu::RowName(row) + " = " + view.value;
+            if (now != lastSaid)
+                fprintf(stderr, "[padtest]   %s\n", now.c_str());
+            lastSaid = now;
+            if (!padTest.empty())
             {
-                SDL_SetRenderDrawColor(ren, 45, 48, 56, 255);
-                SDL_Rect hi{16, y - 6, 720 - 32, 30};
-                SDL_RenderFillRect(ren, &hi);
+                const std::string in = padTest.back();
+                padTest.pop_back();
+                fprintf(stderr, "[padtest] %-8s -> %s\n", in.c_str(),
+                        PushLauncherTestInput(win, in) ? "pushed"
+                                                       : "UNKNOWN INPUT (nothing pushed)");
             }
-            LauncherText(ren, 24, y, rows[i].label, 2,
-                         i == sel ? 245 : 190, i == sel ? 235 : 190, i == sel ? 200 : 195);
-            LauncherText(ren, 300, y, rows[i].value, 2, 200, 170, 60);
-        }
-        // With the scripted pad armed, say where the selection is and what the row
-        // reads AFTER the previous input landed — the line that makes the test a
-        // measurement rather than a run that did not crash.
-        if (getenv("CW_LAUNCHER_PAD_TEST") && sel != lastSaid)
-        {
-            fprintf(stderr, "[padtest]   row %d %s = %s\n", sel, rows[sel].label,
-                    rows[sel].value.empty() ? "(none)" : rows[sel].value.c_str());
-            lastSaid = sel;
-        }
-        else if (getenv("CW_LAUNCHER_PAD_TEST") && rows[sel].value != lastValue)
-        {
-            fprintf(stderr, "[padtest]   row %d %s = %s\n", sel, rows[sel].label,
-                    rows[sel].value.empty() ? "(none)" : rows[sel].value.c_str());
-        }
-        lastValue = rows[sel].value;
-
-        const std::string foot = notice.empty()
-            ? (installed ? UiText(UiStr::GameInstalled) : UiText(UiStr::DropPackage))
-            : notice;
-        LauncherText(ren, 24, 96 + kRows * 34 + 14, foot, 2, 160, 160, 170);
-        // The control hint names the pad only when one is attached, so a
-        // keyboard-only machine is not told about buttons it does not have.
-        LauncherText(ren, 24, 96 + kRows * 34 + 36,
-                     g_controller ? UiText(UiStr::ControlsPad)
-                                  : UiText(UiStr::ControlsKeyboard),
-                     2, 120, 120, 130);
-        SDL_RenderPresent(ren);
-
-        // ---- the scripted pad, if armed ----
-        if (!padTest.empty())
-        {
-            const std::string in = padTest.back();
-            padTest.pop_back();
-            SDL_Event p{};
-            static const struct { const char* name; uint8_t button; } kBtn[] = {
-                { "UP", SDL_CONTROLLER_BUTTON_DPAD_UP },
-                { "DOWN", SDL_CONTROLLER_BUTTON_DPAD_DOWN },
-                { "LEFT", SDL_CONTROLLER_BUTTON_DPAD_LEFT },
-                { "RIGHT", SDL_CONTROLLER_BUTTON_DPAD_RIGHT },
-                { "A", SDL_CONTROLLER_BUTTON_A },
-                { "B", SDL_CONTROLLER_BUTTON_B },
-                { "START", SDL_CONTROLLER_BUTTON_START },
-            };
-            static const struct { const char* name; uint8_t axis; int16_t v; } kAxis[] = {
-                { "LSUP", SDL_CONTROLLER_AXIS_LEFTY, -32000 },
-                { "LSDOWN", SDL_CONTROLLER_AXIS_LEFTY, 32000 },
-                { "LSLEFT", SDL_CONTROLLER_AXIS_LEFTX, -32000 },
-                { "LSRIGHT", SDL_CONTROLLER_AXIS_LEFTX, 32000 },
-                { "LSCENTRE", SDL_CONTROLLER_AXIS_LEFTY, 0 },
-            };
-            bool sent = false;
-            for (const auto& b : kBtn)
-                if (in == b.name)
-                {
-                    p.type = SDL_CONTROLLERBUTTONDOWN;
-                    p.cbutton.button = b.button;
-                    p.cbutton.state = SDL_PRESSED;
-                    sent = SDL_PushEvent(&p) >= 0;
-                }
-            for (const auto& a : kAxis)
-                if (in == a.name)
-                {
-                    p.type = SDL_CONTROLLERAXISMOTION;
-                    p.caxis.axis = a.axis;
-                    p.caxis.value = a.v;
-                    sent = SDL_PushEvent(&p) >= 0;
-                    // A stick must return to centre before it can fire again; the
-                    // recentre is part of the input, not a separate script step.
-                    if (a.v)
-                    {
-                        SDL_Event z{};
-                        z.type = SDL_CONTROLLERAXISMOTION;
-                        z.caxis.axis = a.axis;
-                        z.caxis.value = 0;
-                        padTest.insert(padTest.begin(), "");   // keep the turn count
-                        SDL_PushEvent(&z);
-                        padTest.erase(padTest.begin());
-                    }
-                }
-            fprintf(stderr, "[padtest] %-8s -> %s\n", in.c_str(),
-                    sent ? "pushed" : "UNKNOWN INPUT (nothing pushed)");
         }
 
-        // ---- input ----
+        // ---- input: every device becomes a menu button that is down or up ----
         SDL_Event e;
-        if (!SDL_WaitEventTimeout(&e, 250))
-            continue;
-        switch (e.type)
+        const uint32_t held = keyHeld | padHeld | stickHeld;
+        if (SDL_WaitEventTimeout(&e, held ? 15 : 250))
         {
-        case SDL_QUIT:
-            quit = true;
-            break;
-        case SDL_DROPFILE:
-        {
-            const std::string dropped = e.drop.file;
-            SDL_free(e.drop.file);
-            // Identity first, size second — the same two questions first_run asks.
-            char magic[5] = {};
-            if (FILE* f = fopen(dropped.c_str(), "rb"))
+            SettingsMenu::Action a;
+            switch (e.type)
             {
-                if (fread(magic, 1, 4, f) != 4)
-                    magic[0] = 0;
-                fclose(f);
-            }
-            const std::string m = magic;
-            if (m != "LIVE" && m != "CON " && m != "PIRS")
-            {
-                notice = std::string(UiText(UiStr::NotAPackage)) + "\"" + m + "\"";
-                break;
-            }
-            // Copy it into assets/package (the layout's contract: your package,
-            // kept, so the game can always be re-extracted), then extract.
-            std::error_code ec;
-            const auto pkgDir = HostPaths::Package() / "dropped";
-            std::filesystem::create_directories(pkgDir, ec);
-            const auto pkgDest = pkgDir / std::filesystem::path(dropped).filename();
-            drawProgress(UiText(UiStr::CopyingPackage), 0.1f);
-            std::filesystem::copy_file(dropped, pkgDest,
-                std::filesystem::copy_options::overwrite_existing, ec);
-            if (ec)
-            {
-                notice = std::string(UiText(UiStr::CouldNotCopy)) + ec.message();
-                break;
-            }
-            std::string err;
-            const bool ok = StfsExtract::Extract(pkgDest, HostPaths::Game(), err,
-                [&](uint64_t done, uint64_t total) {
-                    char l[64];
-                    snprintf(l, sizeof l, UiText(UiStr::Unpacking),
-                             unsigned(done >> 20), unsigned(total >> 20));
-                    drawProgress(l, total ? float(double(done) / double(total)) : 1.f);
-                });
-            notice = ok ? std::string(UiText(UiStr::InstalledPressEnter))
-                        : std::string(UiText(UiStr::InstallFailed)) + err.substr(0, 48);
-            break;
-        }
-        case SDL_CONTROLLERDEVICEADDED:
-            OpenController(e.cdevice.which);
-            break;
-        case SDL_CONTROLLERDEVICEREMOVED:
-            CloseController(e.cdevice.which);
-            break;
-        case SDL_CONTROLLERAXISMOTION:
-        {
-            // The left stick as a D-pad, EDGE-TRIGGERED: SDL sends axis motion
-            // continuously while a stick is held, so a level test would scroll the
-            // menu at the event rate. The two thresholds are deliberately apart —
-            // a direction is entered at ~3/4 deflection and left below ~1/4 — because
-            // a single threshold makes a stick resting near it chatter. This exists so
-            // that a Steam Input layout emitting only a stick still works; a Deck
-            // player does not choose the layout the platform picked for them.
-            if (e.caxis.axis != SDL_CONTROLLER_AXIS_LEFTX
-                && e.caxis.axis != SDL_CONTROLLER_AXIS_LEFTY)
-                break;
-            const bool vertical = e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY;
-            int& latch = vertical ? stickY : stickX;
-            const int v = e.caxis.value;
-            const int now = v > 24000 ? 1 : v < -24000 ? -1
-                            : (v > -8000 && v < 8000) ? 0 : latch;
-            if (now == latch || (latch = now) == 0)
-                break;
-            PadKey(vertical ? (now > 0 ? SDLK_DOWN : SDLK_UP)
-                            : (now > 0 ? SDLK_RIGHT : SDLK_LEFT));
-            break;
-        }
-        case SDL_CONTROLLERBUTTONDOWN:
-        {
-            // Every pad button becomes the KEY it corresponds to, pushed back into
-            // this same queue, so the row behaviour below stays the single source of
-            // truth for what a press does. A second implementation of "what does LEFT
-            // do on the RESOLUTION row" is a second thing to keep in step.
-            switch (e.cbutton.button)
-            {
-            case SDL_CONTROLLER_BUTTON_DPAD_UP:    PadKey(SDLK_UP);     break;
-            case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  PadKey(SDLK_DOWN);   break;
-            case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  PadKey(SDLK_LEFT);   break;
-            case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: PadKey(SDLK_RIGHT);  break;
-            case SDL_CONTROLLER_BUTTON_A:          PadKey(SDLK_RETURN); break;
-            case SDL_CONTROLLER_BUTTON_B:          PadKey(SDLK_ESCAPE); break;
-            // START plays from ANY row, which is the one place the pad is not a
-            // spelling of a key: "start the game" is what that button means
-            // everywhere, and a player sitting on the FOV row should not have to walk
-            // back up to PLAY. A is Enter exactly, so it stays row 0 only.
-            case SDL_CONTROLLER_BUTTON_START:      play = true;         break;
-            default: break;
-            }
-            break;
-        }
-        case SDL_KEYDOWN:
-        {
-            const SDL_Keycode k = e.key.keysym.sym;
-            const int dir = (k == SDLK_LEFT) ? -1 : (k == SDLK_RIGHT) ? 1 : 0;
-            if (k == SDLK_UP)
-                sel = (sel + kRows - 1) % kRows;
-            else if (k == SDLK_DOWN)
-                sel = (sel + 1) % kRows;
-            else if (k == SDLK_RETURN && sel == 0)
-                play = true;
-            else if (k == SDLK_ESCAPE)
+            case SDL_QUIT:
                 quit = true;
-            else if (dir)
-                switch (sel)
-                {
-                case 1:
-                    Settings_SetDisplayMode(
-                        CzDisplayMode((int(Settings_DisplayMode()) + dir + 3) % 3));
+                break;
+            case SDL_DROPFILE:
+            {
+                const std::filesystem::path dropped = FromUtf8(e.drop.file);
+                SDL_free(e.drop.file);
+                install(dropped);
+                break;
+            }
+            case SDL_CONTROLLERDEVICEADDED:
+                OpenController(e.cdevice.which);
+                break;
+            case SDL_CONTROLLERDEVICEREMOVED:
+                CloseController(e.cdevice.which);
+                padHeld = stickHeld = 0;
+                if (!g_controller)
+                    pad = false;
+                break;
+            case SDL_CONTROLLERAXISMOTION:
+            {
+                // The left stick as a D-pad, which also lets a Steam Input layout emitting
+                // only a stick work.
+                if (e.caxis.axis != SDL_CONTROLLER_AXIS_LEFTX &&
+                    e.caxis.axis != SDL_CONTROLLER_AXIS_LEFTY)
                     break;
-                case 2:
-                {
-                    // Cycle the ladder; the display's own size joins it so "native"
-                    // is always one press away even on odd panels.
-                    std::vector<std::pair<uint32_t, uint32_t>> list;
-                    for (const auto& p : kLauncherRes)
-                        if (Settings_ValidInternalRes(p[0], p[1]))
-                            list.push_back({p[0], p[1]});
-                    uint32_t dw = 0, dh = 0;
-                    if (Host_DisplaySize(&dw, &dh) && Settings_ValidInternalRes(dw, dh))
+                const bool vertical = e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY;
+                const uint32_t less = vertical ? SettingsMenu::kUp : SettingsMenu::kLeft;
+                const uint32_t more = vertical ? SettingsMenu::kDown : SettingsMenu::kRight;
+                stickHeld = SettingsMenu::StickDirections(stickHeld, e.caxis.value, less, more);
+                if (stickHeld & (less | more))
+                    pad = true;
+                break;
+            }
+            case SDL_CONTROLLERBUTTONDOWN:
+            case SDL_CONTROLLERBUTTONUP:
+                for (const PadBinding& b : kPadMap)
+                    if (b.sdl == e.cbutton.button)
                     {
-                        bool have = false;
-                        for (auto& p : list)
-                            if (p.first == dw && p.second == dh)
-                                have = true;
-                        if (!have)
-                            list.push_back({dw, dh});
+                        if (e.type == SDL_CONTROLLERBUTTONDOWN)
+                            padHeld |= b.button;
+                        else
+                            padHeld &= ~uint32_t(b.button);
                     }
-                    if (list.empty())
-                        break;
-                    int cur = 0;
-                    for (int i = 0; i < int(list.size()); ++i)
-                        if (list[i].first == rw && list[i].second == rh)
-                            cur = i;
-                    const auto& next =
-                        list[(cur + dir + int(list.size())) % int(list.size())];
-                    Settings_SetInternalRes(next.first, next.second);
-                    break;
-                }
-                case 3:
-                    Settings_SetVSync(!Settings_VSync());
-                    break;
-                case 4:
-                    Settings_SetShadowTier((Settings_ShadowTier() + dir + 3) % 3);
-                    break;
-                case 5:
+                pad = true;
+                break;
+            case SDL_KEYDOWN:
+            case SDL_KEYUP:
+                if (const uint32_t b = SettingsMenu::ButtonForKey(MenuVk(e.key.keysym)))
                 {
-                    // MSAA (part 108): OFF/2X/4X, the launcher being the natural
-                    // home of a next-launch setting.
-                    static const int kMsaa[] = { 0, 2, 4 };
-                    Settings_SetMsaa(kMsaa[(msaaIdx + dir + 3) % 3]);
-                    break;
+                    if (e.type == SDL_KEYDOWN)
+                        keyHeld |= b;
+                    else
+                        keyHeld &= ~b;
+                    pad = false;
                 }
-                case 6:
-                {
-                    static const int caps[] = { 0, 30, 60, 120 };
-                    int cur = 0;
-                    for (int i = 0; i < 4; ++i)
-                        if (caps[i] == Settings_FpsCap())
-                            cur = i;
-                    Settings_SetFpsCap(caps[(cur + dir + 4) % 4]);
-                    break;
-                }
-                case 7:
-                    Settings_SetFov(std::clamp(Settings_Fov() + dir * 5, 0, 20));
-                    break;
-                case 8:
-                    Settings_SetLanguage(kLangIds[(langIdx + dir + 6) % 6]);
-                    break;
-                }
-            break;
+                break;
+            case SDL_WINDOWEVENT:
+                if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
+                    keyHeld = padHeld = stickHeld = 0;
+                break;
+            case SDL_MOUSEMOTION:
+                // Only where it is now matters; a 1000 Hz mouse would otherwise queue
+                // faster than the window redraws.
+                while (SDL_PeepEvents(&e, 1, SDL_GETEVENT, SDL_MOUSEMOTION,
+                                      SDL_MOUSEMOTION) > 0) {}
+                if (pointAt(e.motion.x, e.motion.y, a))
+                    SettingsMenu::Point(a, false, machine, cur);
+                break;
+            case SDL_MOUSEBUTTONDOWN:
+                if (e.button.button == SDL_BUTTON_LEFT && pointAt(e.button.x, e.button.y, a))
+                    act(SettingsMenu::Point(a, true, machine, cur));
+                break;
+            case SDL_MOUSEWHEEL:
+            {
+                int mx = 0, my = 0;
+                SDL_GetMouseState(&mx, &my);
+                if (pointAt(mx, my, a))
+                    act(SettingsMenu::Wheel(a, e.wheel.y, machine, cur));
+                break;
+            }
+            }
         }
-        }
+        machine.padPrompts = pad;     // this very press may be the first from the pad
+        const uint32_t pressed =
+            keys.Update(keyHeld | padHeld | stickHeld, SDL_GetTicks(),
+                        SettingsMenu::Repeats(SettingsMenu::Selected(machine, cur), machine));
+        for (uint32_t bit = 1; bit <= SettingsMenu::kY; bit <<= 1)
+            if (pressed & bit)
+                act(SettingsMenu::Press(bit, machine, cur));
     }
 
     if (play)
@@ -3028,19 +2837,23 @@ bool Host_DisplaySize(uint32_t* w, uint32_t* h)
     return dw && dh;
 }
 
-int Host_DisplayModeList(uint32_t* wh, int maxPairs)
+SettingsMenu::Machine Host_PanelMachine()
 {
-    std::lock_guard<std::mutex> lock(g_displayModesMutex);
-    int n = 0;
-    for (const auto& [w, h] : g_displayModes)
+    SettingsMenu::Machine m;
+    m.inGame = true;
+    m.padPrompts = NativeKbm_LastInputIsPad();
+    Host_DisplaySize(&m.screenW, &m.screenH);
     {
-        if (n >= maxPairs)
-            break;
-        wh[n * 2] = w;
-        wh[n * 2 + 1] = h;
-        ++n;
+        std::lock_guard<std::mutex> lock(g_displayModesMutex);
+        m.sizes = g_displayModes;
     }
-    return n;
+    if (m.sizes.empty())   // headless: no screen has published a list
+        for (int i = 0; i < kStandardResCount; ++i)
+            m.sizes.emplace_back(kStandardRes[i][0], kStandardRes[i][1]);
+    VkRenderer_RunningInternalRes(&m.runningW, &m.runningH);
+    m.runningMsaa = VkRenderer_MsaaSamples();
+    m.rayTracing = VkRenderer_RtAvailable();
+    return m;
 }
 
 bool Host_PadState(uint32_t userIndex, HostPadState& out)
@@ -3085,6 +2898,31 @@ void Host_RequestQuit(const char* why)
     g_quitReason.store(why, std::memory_order_release);
 }
 
+// THE MOUSE IN THE SETTINGS PANEL. The pointer is free while the panel is up (the capture
+// below lets go of it), and it used to do nothing there: motion and clicks went to the
+// game underneath. What is under it comes from the panel's own layout, and the
+// press is queued for the guest-side pump (cpu/pc_options_cw.cpp), which stays the only one
+// that changes a setting while the game runs.
+static void PanelPointer(int mx, int my, SettingsMenu::PanelInput::Kind kind, int notches)
+{
+    int ww = 0, wh = 0;
+    SDL_GetWindowSize(g_window, &ww, &wh);
+    if (ww <= 0 || wh <= 0)
+        return;
+    // The swapchain overlay's canvas is 1280x720 (Host_DebugOverlayRender); the readback
+    // arm draws the panel straight onto the renderer's output.
+    int cw = 1280, ch = 720;
+    if (!g_wantVulkanSwapchain && g_renderer)
+        SDL_GetRendererOutputSize(g_renderer, &cw, &ch);
+    const HostOverlayMap at = Host_OverlayMap(ww, wh, cw, ch);
+    const SettingsMenu::Picture p =
+        SettingsMenu::DrawPanel(Host_PanelMachine(), SettingsMenu::PanelCursor(), cw, ch);
+    SettingsMenu::PanelInput in{ kind, {}, notches };
+    if (SettingsMenu::Hit(p, int((mx - at.offX) / at.scale), int((my - at.offY) / at.scale),
+                          in.action))
+        SettingsMenu::QueuePanelInput(in);
+}
+
 void Host_WindowRun()
 {
     if (!g_active)
@@ -3105,6 +2943,11 @@ void Host_WindowRun()
         // SDL_StopTextInput at start-up, and why, are above).
         CwOverlay_SyncTextInput();
         SDL_Event e;
+        static bool panelClick = false;   // a button went down in the panel and is still down
+        if (panelClick && !SDL_GetMouseState(nullptr, nullptr))
+            panelClick = false;
+        bool panelMoved = false;      // where the pointer went, looked up once per loop
+        int panelX = 0, panelY = 0;
         while (SDL_PollEvent(&e))
         {
             // The XenonLive overlay sees every event: its own toggle (Shift+Tab,
@@ -3142,6 +2985,13 @@ void Host_WindowRun()
                 case SDL_MOUSEMOTION:
                     if (CwOverlay_Open())
                         break;
+                    if (Settings_OverlayVisible())
+                    {
+                        panelMoved = true;
+                        panelX = e.motion.x;
+                        panelY = e.motion.y;
+                        break;
+                    }
                     // Relative deltas only — absolute positions mean nothing to a
                     // stick. Accumulated here, consumed (and zeroed) by the pad
                     // assembly below in this same loop iteration. The native path
@@ -3156,6 +3006,19 @@ void Host_WindowRun()
                 {
                     if (CwOverlay_Open())
                         break;
+                    if (Settings_OverlayVisible())
+                    {
+                        NativeKbm_MouseButtons(0);   // the game must not see this click
+                        panelClick |= e.type == SDL_MOUSEBUTTONDOWN;
+                        if (e.type == SDL_MOUSEBUTTONDOWN &&
+                            e.button.button == SDL_BUTTON_LEFT)
+                        {
+                            NativeKbm_NoteDeviceInput(false);
+                            PanelPointer(e.button.x, e.button.y,
+                                         SettingsMenu::PanelInput::Click, 0);
+                        }
+                        break;
+                    }
                     // Level state for the native path's BUTTON_1/2/3 sources.
                     const uint32_t mb = SDL_GetMouseState(nullptr, nullptr);
                     uint32_t mask = 0;
@@ -3168,8 +3031,16 @@ void Host_WindowRun()
                     break;
                 }
                 case SDL_MOUSEWHEEL:
-                    if (e.wheel.y != 0 && !CwOverlay_Open())
-                        NativeKbm_MouseWheel(e.wheel.y);
+                    if (e.wheel.y == 0 || CwOverlay_Open())
+                        break;
+                    if (Settings_OverlayVisible())
+                    {
+                        int mx = 0, my = 0;
+                        SDL_GetMouseState(&mx, &my);
+                        PanelPointer(mx, my, SettingsMenu::PanelInput::WheelNotch, e.wheel.y);
+                        break;
+                    }
+                    NativeKbm_MouseWheel(e.wheel.y);
                     break;
                 case SDL_KEYUP:
                     NativeKbmKeyEvent(e.key, false);
@@ -3215,6 +3086,9 @@ void Host_WindowRun()
                     break;
             }
         }
+
+        if (panelMoved && Settings_OverlayVisible())
+            PanelPointer(panelX, panelY, SettingsMenu::PanelInput::Hover, 0);
 
         // A display-mode change from the PC options screen (part 60). The verb runs on
         // a guest thread; the SDL calls have to happen HERE, on the window thread.
@@ -3276,10 +3150,14 @@ void Host_WindowRun()
             // visible cursor or focus leaves, and a pad player who never moves the
             // mouse feeds zero deltas either way. State-change only:
             // SDL_SetRelativeMouseMode is not free.
-            const bool wantRel =
+            bool wantRel =
                 g_keyboardFocus &&
                 !g_debugOverlayVisible.load(std::memory_order_acquire) &&
                 !Settings_OverlayVisible() && !CwOverlay_Open();
+            // Clicking CLOSE closes the panel with the button still down. Captured, that
+            // button is the pad's X, so wait for its release.
+            if (panelClick && SDL_GetMouseState(nullptr, nullptr))
+                wantRel = false;
             if (wantRel != g_relativeMouse)
             {
                 SDL_SetRelativeMouseMode(wantRel ? SDL_TRUE : SDL_FALSE);

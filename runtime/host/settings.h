@@ -98,17 +98,25 @@ bool Settings_ValidInternalRes(uint32_t w, uint32_t h);
 void Settings_InternalRes(uint32_t& w, uint32_t& h);
 void Settings_SetInternalRes(uint32_t w, uint32_t h);
 
-// THE PENDING RESOLUTION (part 91) — what the panel's Resolution row is SHOWING but
-// the player has not APPLIED yet. Stepping the row moves only this; the X press
-// persists it (Settings_SetInternalRes) and hands it to the renderer's live-apply
-// seam; leaving the panel discards it. 0,0 = nothing pending (the row shows the
-// persisted value). NOT saved to the file — it is UI state that happens to be
-// shared between the input pump (cpu/pc_options.cpp) and the drawer
-// (host/window.cpp), which is the same reason the overlay selection lives here.
-void Settings_PendingInternalRes(uint32_t& w, uint32_t& h);
-void Settings_SetPendingInternalRes(uint32_t w, uint32_t h);
+// THE STANDARD RESOLUTION LADDER: the familiar 16:9, 16:10 and 21:9 sizes, ordered by
+// height then width. Both menus offer these beside the display's own modes, because on
+// macOS those are the "looks like" sizes, which hold odd ones and leave out 1280x720. Not
+// every entry fits every display: filter by the display's size.
+extern const uint32_t kStandardRes[][2];
+extern const int kStandardResCount;
+// THE SIZE A SAVED ONE RUNS AT ON THIS SCREEN, for the menus: they show what is running,
+// not what the file says. The rule is the renderer's own at boot (InternalRes in
+// gpu/vk_renderer.cpp): a size larger than the screen runs at 1280x720, and an unknown
+// screen (0x0) changes nothing. The file is not rewritten, so on the larger screen the
+// saved size comes back. Case Zero later fits to the screen's own size instead; taking
+// that means changing both places.
+void Settings_FitInternalRes(uint32_t& w, uint32_t& h, uint32_t screenW, uint32_t screenH);
 
 void Settings_SetDisplayMode(CzDisplayMode m);
+// How many of the modes the menu offers, and what it calls them. One place, so that a
+// platform where two of them are the same thing can offer fewer.
+int  Settings_DisplayModeCount();
+const char* Settings_DisplayModeName(CzDisplayMode m);
 void Settings_SetRenderScale(uint32_t s);
 void Settings_SetVSync(bool on);
 void Settings_SetShadowTier(int tier);
@@ -129,8 +137,8 @@ void Settings_SetMouseSens(int s);
 // on this image): the Xbox console-language ID both HLE sites (ExGetXConfigSetting
 // 3/9 and XGetLanguage) answer with. The disc ships six prose banks — 1=en 2=ja
 // 4=fr 5=es 6=it 7=ko — and the setter clamps to those. Read ONCE by the guest at
-// boot (A1), so only the launcher offers it; a live in-game row would silently not
-// apply. CW_LANGUAGE=N (dev arm) wins over this.
+// boot (A1), so a change made in game applies at the next launch and the row says so.
+// CW_LANGUAGE=N (dev arm) wins over this.
 int  Settings_Language();
 // The language this RUN actually uses: CW_LANGUAGE wins over the file, exactly as the
 // kernel's ExGetXConfigSetting(3,9) answers it. ONE implementation, because two of them
@@ -156,8 +164,23 @@ int  Settings_ConsumePendingDisplayMode();
 // (input, focus, exit handshake) compiled out of the 360 XEX — so the menu the
 // operator asked for is drawn by the host over the game's own options hub and
 // driven from the pad seam. This state lives HERE because both sides need it:
-// window.cpp draws it, the guest-side input pump mutates it.
+// window.cpp draws it, the guest-side input pump mutates it. Where the player is in it (tab,
+// row, a resolution not applied yet) is SettingsMenu's (host/settings_menu.h).
 bool Settings_OverlayVisible();
 void Settings_SetOverlayVisible(bool on);
-int  Settings_OverlaySelection();          // 0..7 (eight rows as of part 91)
-void Settings_SetOverlaySelection(int row);
+
+// WHAT A FRESH INSTALL HAS, for the menu's reset key and its "DEFAULT ..." line. Differs
+// on the Steam Deck build (settings.cpp's State).
+struct CzSettingsDefaults
+{
+    CzDisplayMode displayMode;
+    uint32_t resW, resH;
+    bool vsync;
+    int shadowTier, msaa, fpsCap, fov, crowdLodX10, shadowBiasX100, mouseSens, language;
+};
+CzSettingsDefaults Settings_Defaults();
+
+// What the file said when it was last loaded, for the setting the title reads once while
+// booting. A later change to it applies at the next launch, and the in-game menu compares
+// against this to say so.
+int  Settings_BootLanguage();

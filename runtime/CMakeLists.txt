@@ -393,6 +393,8 @@ add_executable(cw_runtime
     host/overlay_gen.cpp             # release §0: first-run KB/M overlay generation
     gpu/d3d_draw_stub.cpp
     host/settings.cpp                # the Visuals panel's persistent store (imported from Case Zero part 60)
+    host/settings_menu.cpp           # the rows the launcher and the in-game panel share
+    host/settings_menu_draw.cpp      # where they are drawn and clicked
     host/ui_font.cpp                 # the 5x7 glyphs every host-drawn screen shares
     host/ui_strings.cpp              # the launcher's and settings panel's strings in the subtitle language (Case Zero 8c43c27, imported 2026-09-17)
     host/window.cpp                  # phase 3; compiles to stubs without CW_HAVE_SDL
@@ -739,6 +741,17 @@ if(CW_SPLIT_DEBUG)
                 $<TARGET_FILE:cw_runtime>
         COMMENT "Splitting debug info into cw_runtime.debug and stripping the binary")
 endif()
+
+# THE SETTINGS MENU'S CHECK (tools/settings_menu_test.cpp): the rows, their stepping and
+# defaults, held keys, an old settings file, and every string laid out on every tab in every
+# language of both menus. Needs no window and is not built by default. Exit 1 = a prediction
+# failed; `--dump DIR` writes the pictures.
+add_executable(settings_menu_test EXCLUDE_FROM_ALL
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/settings_menu_test.cpp
+    host/settings_menu.cpp host/settings_menu_draw.cpp host/settings.cpp
+    host/ui_strings.cpp host/ui_font.cpp)
+target_include_directories(settings_menu_test PRIVATE host)
+
 # miniz (thirdparty/miniz, public domain): only the deflate + PNG-writing half is wanted.
 # The zlib-compatible names are switched off so they cannot collide with the zlib the
 # static libcurl of the release legs carries; the archive and stdio halves are dead

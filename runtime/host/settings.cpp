@@ -2,10 +2,13 @@
 // env-wins rule its consumers enforce.
 
 #include "settings.h"
-#include "window.h"
+#include "settings_menu.h"
+#include "ui_strings.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -80,6 +83,7 @@ bool ValidFpsCap(long v)
 
 std::mutex g_mutex;
 State g_state;
+int g_bootLanguage = g_state.language;   // Settings_BootLanguage
 std::string g_path;
 
 // -1 = nothing pending. Written by Settings_SetDisplayMode from whichever guest
@@ -282,6 +286,7 @@ void Settings_Load(const std::string& path)
     if (g_state.renderScale < 1) g_state.renderScale = 1;
     if (g_state.renderScale > 4) g_state.renderScale = 4;
     g_state.aspect = uint64_t(g_state.resW) * 9 > uint64_t(g_state.resH) * 16 ? 1 : 0;
+    g_bootLanguage = g_state.language;
     fprintf(stderr, "[settings] %s: display_mode=%d res=%ux%u vsync=%d "
                     "shadow_tier=%d msaa=%d fps_cap=%d fov=%d\n", path.c_str(),
             int(g_state.displayMode), g_state.resW, g_state.resH,
@@ -418,6 +423,35 @@ void Settings_SetLanguage(int id)
     SaveLocked();
 }
 
+int Settings_BootLanguage()
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_bootLanguage;
+}
+
+CzSettingsDefaults Settings_Defaults()
+{
+    const State d;
+    return { d.displayMode, d.resW, d.resH, d.vsync, d.shadowTier, d.msaa, d.fpsCap, d.fov,
+             d.crowdLodX10, d.shadowBiasX100, d.mouseSens, d.language };
+}
+
+const uint32_t kStandardRes[][2] = {
+    { 1280, 720 },  { 1280, 800 },  { 1600, 900 },  { 1440, 900 },
+    { 1680, 1050 }, { 1920, 1080 }, { 2560, 1080 }, { 1920, 1200 },
+    { 2560, 1440 }, { 3440, 1440 }, { 2560, 1600 }, { 3840, 1600 },
+    { 3200, 1800 }, { 3840, 2160 },
+};
+const int kStandardResCount = int(sizeof(kStandardRes) / sizeof(kStandardRes[0]));
+
+void Settings_FitInternalRes(uint32_t& w, uint32_t& h, uint32_t screenW, uint32_t screenH)
+{
+    if (!screenW || !screenH || (w <= screenW && h <= screenH))
+        return;
+    w = 1280;
+    h = 720;
+}
+
 // See settings.h for the rule. The caps: 2880 tall / 6880 wide is 4x the title's
 // frame in each direction, the same ceiling the integer path had. The floor on the
 // aspect is 16:10 since part 108 (the Steam Deck's 1280x800; narrow mode in
@@ -447,6 +481,21 @@ void Settings_SetInternalRes(uint32_t w, uint32_t h)
     SaveLocked();
 }
 
+int Settings_DisplayModeCount()
+{
+    return 3;
+}
+
+const char* Settings_DisplayModeName(CzDisplayMode m)
+{
+    switch (m)
+    {
+        case CzDisplayMode::Windowed:   return UiText(UiStr::Window);
+        case CzDisplayMode::Borderless: return UiText(UiStr::Borderless);
+        case CzDisplayMode::Fullscreen: return UiText(UiStr::Fullscreen);
+    }
+    return UiText(UiStr::Window);
+}
 
 void Settings_SetDisplayMode(CzDisplayMode m)
 {
@@ -535,9 +584,6 @@ int Settings_ConsumePendingDisplayMode()
 namespace
 {
 std::atomic<bool> g_overlayVisible{ false };
-std::atomic<int> g_overlaySelection{ 0 };
-// One word so a torn W/H pair cannot exist between the pump and the drawer.
-std::atomic<uint64_t> g_pendingRes{ 0 };
 }
 
 bool Settings_OverlayVisible()
@@ -547,40 +593,11 @@ bool Settings_OverlayVisible()
 
 void Settings_SetOverlayVisible(bool on)
 {
+    // Opening or closing the panel starts it over: on the tabs, with no unapplied
+    // resolution. The row must never come up showing one from a previous visit, and
+    // leaving without applying means "keep what I have" (part 91, the operator's spec).
+    SettingsMenu::ResetPanel();
     g_overlayVisible.store(on, std::memory_order_release);
-    if (on)
-        g_overlaySelection.store(0, std::memory_order_release);
-    // Opening OR closing the panel discards an unapplied resolution — the row must
-    // never come up showing a stale pending from a previous visit, and leaving
-    // without X means "keep what I have" (part 91, the operator's apply-button spec).
-    g_pendingRes.store(0, std::memory_order_release);
-}
-
-void Settings_PendingInternalRes(uint32_t& w, uint32_t& h)
-{
-    const uint64_t v = g_pendingRes.load(std::memory_order_acquire);
-    w = uint32_t(v >> 32);
-    h = uint32_t(v);
-}
-
-void Settings_SetPendingInternalRes(uint32_t w, uint32_t h)
-{
-    g_pendingRes.store(w && h ? (uint64_t(w) << 32) | h : 0,
-                       std::memory_order_release);
-}
-
-int Settings_OverlaySelection()
-{
-    return g_overlaySelection.load(std::memory_order_acquire);
-}
-
-void Settings_SetOverlaySelection(int row)
-{
-    if (row < 0)
-        row = 0;
-    if (row > 9)
-        row = 9;
-    g_overlaySelection.store(row, std::memory_order_release);
 }
 
 int Settings_CrowdLodX10()
