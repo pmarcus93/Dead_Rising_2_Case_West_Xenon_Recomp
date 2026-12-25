@@ -48,6 +48,41 @@ std::atomic<uint32_t> g_rptrWriteback{ 0 };
 std::atomic<uint32_t> g_gpuIdentifier{ 0 };
 std::atomic<bool> g_pumpRunning{ false };
 
+// The write pointer the pump walks to. (CW_RING_TRACE below also prints the mirror.)
+//
+// The kick site in `sub_825B6418` stores the MIRROR (0x825B6608), then `sync`, then
+// CP_RB_WPTR (0x825B6614, the only store to it in this image). vd.h calls the choice
+// between the two free. That holds only on x86: TSO keeps every store the guest made
+// before the mirror visible before the mirror. ARM64 does not. The mirror can be seen by
+// the pump's core ahead of the packets it covers, and the walk then reads ring/IB memory
+// the guest has not finished writing: Case Zero's first macOS runs printed `indirect
+// buffer TRUNCATED` over a record list and then faulted or froze. The register is stored
+// AFTER the guest's barrier (a real `dmb ish` on arm64, XenonRecomp patch 0014), which
+// is the word real hardware reads; the acquire fence then keeps our own later loads of
+// ring memory from being satisfied before this one. x86 keeps the mirror, unchanged.
+// CW_RING_WPTR_MIRROR=1 is the control arm on arm64. It keeps the acquire fence, which
+// v1.1.2 did not have, so it undoes only the choice of word.
+uint32_t LoadKickedWptr(uint8_t* base, uint32_t userData)
+{
+#if defined(__aarch64__) || defined(_M_ARM64)
+    static const bool mirror = [] {
+        const bool m = getenv("CW_RING_WPTR_MIRROR") != nullptr;
+        KLOG("ring write pointer: %s\n",
+             m ? "the device MIRROR (CW_RING_WPTR_MIRROR — the x86 choice, unordered on "
+                 "arm64)"
+               : "CP_RB_WPTR + acquire (arm64 default; CW_RING_WPTR_MIRROR=1 is the "
+                 "control)");
+        return m;
+    }();
+    const uint32_t w = mirror ? PPC_LOAD_U32(userData + kDeviceKickedWptr)
+                              : PPC_LOAD_U32(kCpRbWptrAddress);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return w;
+#else
+    return PPC_LOAD_U32(userData + kDeviceKickedWptr);
+#endif
+}
+
 // Physical addresses reach us through MmGetPhysicalAddress, which answers with
 // `address & 0x1FFFFFFF`. Our physical arena is the cached view at 0xA0000000
 // (kernel/heap.cpp), so the way back is a single OR — the exact inverse, which is
@@ -612,7 +647,8 @@ void GraphicsInterruptPump()
         // The command processor.
         //
         // Take the write pointer from the driver's own mirror at
-        // [device + kDeviceKickedWptr], then publish where we actually got to. Note
+        // [device + kDeviceKickedWptr], or on arm64 from CP_RB_WPTR (LoadKickedWptr),
+        // then publish where we actually got to. Note
         // this title's mirror already carries a ring-RELATIVE index (the kick site
         // masks it with the ring size before storing), which Pm4_Execute's `% ring`
         // handles either way.
@@ -642,7 +678,7 @@ void GraphicsInterruptPump()
                 return off;
             }();
             Pm4_SetRptrPublishSlot(noMidwalk ? 0 : g_rptrWriteback.load());
-            const uint32_t kickedWptr = PPC_LOAD_U32(userData + kDeviceKickedWptr);
+            const uint32_t kickedWptr = LoadKickedWptr(base, userData);
             const uint64_t tWalk = NowNs();
             g_pumpWalkStartNs.store(tWalk, std::memory_order_relaxed);
             const uint32_t cursor = Pm4_Execute(base, kickedWptr);
@@ -758,8 +794,8 @@ void GraphicsInterruptPump()
         }
 
         // CW_RING_TRACE=1: the words the command processor runs on, sampled once a
-        // second from the driver's own device struct — including the MMIO dword we
-        // deliberately do NOT use, so "the mirror and the register agree" stays a
+        // second from the driver's own device struct — including the MMIO dword, which the
+        // walk uses only on arm64 (LoadKickedWptr), so "the mirror and the register agree" stays a
         // measurement rather than an inherited assumption (see vd.h).
         if (getenv("CW_RING_TRACE") && userData && (ticks % (1000 / vblankMs)) == 0)
         {

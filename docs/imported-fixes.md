@@ -1372,3 +1372,44 @@ first-sight VS not in the dump set were removed so they re-translate with the ep
 | **Address derivation** | Case Zero's classifier `sub_827A2E10` uniquely matches Case West `sub_8273B160` over 80 instructions; the table builder `sub_827ACF00` uniquely matches `sub_827468F0` over 80 instructions. Both are function starts in `ppc/`. The hook's name pointer remains in `r5`. |
 | **Change** | The classifier wrapper temporarily moves the digit before `Shape` for only `chestupper_neck` and `headwear` names followed by `Deformed`, then restores the original guest string. `CW_ZOMBIE_NAME_FIX=0` is the control. |
 | **Gate** | **Deferred to the next build**, per the operator. The archives and the positive-control classifier shape match are established; the guest hide-mask values and in-game appearance still need the DebugJump default/control A/B. |
+
+## §17: Case Zero's ring write pointer fix for arm64 (2026-12-25)
+
+| | |
+|---|---|
+| **Source** | Case Zero Recomp Forward `e9e0766` (#1): on arm64 the pump walks the ring to `CP_RB_WPTR` with an acquire fence, not to the device's mirror of it |
+| **Method** | `git merge-file` with base = CZ@`e9e0766^` renamed, theirs = CZ@`e9e0766` renamed, ours = this tree. 0 conflicts, one file (`runtime/gpu/vd.cpp`). The comments were then adapted to this image |
+| **Kick site, read here** | In `sub_825B6418`: mirror store `0x825B6608`, `sync`, `CP_RB_WPTR` store `0x825B6614`. Each store instruction occurs once in the image. The backport plan's `0x825B64F0` is the loop head before them, not the store |
+| **Why it applies** | The mirror is stored BEFORE the guest's barrier and the register AFTER it. x86 keeps the packets visible first either way; arm64 does not. x86 builds are unchanged |
+| **Control** | `CW_RING_WPTR_MIRROR=1` reads the mirror. It keeps the new acquire fence, which v1.1.2 did not have, so it undoes only the choice of word. The unmodified v1.1.2 binary is the stricter control |
+| **Status** | **The defect is present here. That this fix cures it is NOT YET PROVEN by runs**; it is kept on the evidence of the code |
+
+**Runs.** M4 Pro, macOS 27.3, AutoChuck (DebugJump, RIGHT x4), `CW_VKDRAW=1`, windowed, no
+save. The new build uses the control's own `ppc/` and XenonRecomp (`14f2e00`), so generated
+code is the same in every row. All runs had the Metal HUD and `CW_RING_TRACE=1`, except the
+control's first, which had neither.
+
+| speed | arm | runs | froze or crashed |
+|---|---|---|---|
+| uncapped (about 120 fps) | v1.1.2 control | 6 | 4 |
+| uncapped | new build, `CW_RING_WPTR_MIRROR=1` | 3 | 1 |
+| uncapped | new build, default | 4 | 0 |
+| `CW_FPS_CAP=30` | new build, `CW_RING_WPTR_MIRROR=1` | 4 | 0 |
+| `CW_FPS_CAP=30` | new build, default | 4 | 0 |
+
+* The five failures: four freezes (about 117, 38, 82 and 64 s after launch) and one guest null
+  read in `sub_82812410` while opening DebugJump. All three freezes that had the ring trace on
+  read `truncated=1`; every full-length traced run read 0. The null read had `truncated=0`,
+  happened once, and is not shown to have this cause.
+* The arms are not separated: 5 failures in 9 uncapped runs against 0 in 4 is about a 1 in 10
+  result by chance. Two uncapped runs of each arm lasted only 100 s and would miss a late
+  freeze. The run counts also mix two routes to the level (a fixed title wait, and `WAITJUMP`).
+* The 30 fps cap says nothing about the fix, because the old behaviour did not fail under it.
+* `FeProbe_Report` faults at exit in some runs of the control and of both arms. It is after the
+  last frame and is not counted.
+
+**Owed:** five uncapped full-length pairs, the long idle at the title, a play session, and the
+PM4 oracles (there are no captures on this Mac). `vd.h` still calls the choice between the two
+words free, which holds only on x86. If a default run ever freezes with `truncated=1`, look
+next at the opposite direction: the read pointer and fence words are published with plain
+stores, with no release barrier on arm64.
