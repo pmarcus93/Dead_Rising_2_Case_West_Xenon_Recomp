@@ -315,17 +315,11 @@ struct BitSink
 // part-60 ladder in the Python's docstring: the guest decoder crashes with heap
 // corruption on every degenerate stream (stored entries, literal-only fixed
 // trees), and the cure is streams statistically like the shipped ones.
-Bytes LzxEncodeStream(const Bytes& data)
+// One chunk: an independent LZX stream of at most 32 KB, framed as the shipped
+// encoder frames it ({BE u32 frameLen; 0xFF; BE u16 rawLen; BE u16 cmpLen; bits; 5
+// zero bytes}), appended to `out`.
+static void AppendLzxChunk(Bytes& out, const Bytes& chunk)
 {
-    if (data.size() > 0x8000)
-        Refuse("lzx_encode_stream: " + std::to_string(data.size()) +
-               " bytes needs multiple chunks, and multi-chunk streams from this "
-               "encoder are REFUSED by the guest decoder");
-    Bytes out;
-    AppendBE32(out, uint32_t(data.size()));
-    AppendBE32(out, 0x8000);
-
-    const Bytes& chunk = data; // single chunk by the assert above
     const int n = int(chunk.size());
 
     // ---- pass 1: greedy LZ77 with an R0/R1/R2-aware cost preference
@@ -595,6 +589,25 @@ Bytes LzxEncodeStream(const Bytes& data)
     frame.insert(frame.end(), 5, 0);
     AppendBE32(out, uint32_t(frame.size()));
     out.insert(out.end(), frame.begin(), frame.end());
+}
+
+// MULTI-CHUNK. The single-chunk refusal below was measured in Case Zero on ONE path:
+// preload4.big's boot preload, which rejects every re-encode this file can produce. An
+// archive the game reads LOOSE is different: there Case Zero's game decoded a 7-chunk
+// stream from this encoder cleanly. So a caller that knows its archive is read loose asks
+// for chunks, and everyone else keeps the refusal.
+Bytes LzxEncodeStream(const Bytes& data, bool multiChunk = false)
+{
+    if (data.size() > 0x8000 && !multiChunk)
+        Refuse("lzx_encode_stream: " + std::to_string(data.size()) +
+               " bytes needs multiple chunks, and multi-chunk streams from this "
+               "encoder are REFUSED by the guest decoder");
+    Bytes out;
+    AppendBE32(out, uint32_t(data.size()));
+    AppendBE32(out, 0x8000);
+    for (size_t at = 0; at < data.size(); at += 0x8000)
+        AppendLzxChunk(out, Bytes(data.begin() + at,
+                                  data.begin() + std::min(data.size(), at + size_t(0x8000))));
     return out;
 }
 
