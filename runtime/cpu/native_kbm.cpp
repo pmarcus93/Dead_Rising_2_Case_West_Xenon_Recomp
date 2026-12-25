@@ -89,6 +89,7 @@
 // be a known function start. Any mismatch declines the whole feature loudly.
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -1247,7 +1248,57 @@ struct SwapString
     const char* what;
     uint32_t off;                    // offset of the region inside the bank file
     std::vector<uint8_t> kb, pad;    // both variants, same region length
+    std::vector<uint8_t> other[kPadLayouts - 1];   // PlayStation, Nintendo; empty = as pad
+    const std::vector<uint8_t>& Text(int device) const
+    {
+        if (device == DEV_KB)
+            return kb;
+        if (device > DEV_PAD && !other[device - DEV_PAD - 1].empty())
+            return other[device - DEV_PAD - 1];
+        return pad;
+    }
+    bool Is(const uint8_t* region) const
+    {
+        for (int d = DEV_KB; d <= DEV_KB + kPadLayouts; ++d)
+            if (memcmp(region, Text(d).data(), Text(d).size()) == 0)
+                return true;
+        return false;
+    }
 };
+
+// THE TEXTS THAT NAME A BUTTON, on a pad that is not an Xbox pad. Two in the whole bank (a
+// census of this game's six languages): PRESS START, and "press A to continue" after a pad
+// is unplugged. The dodge roll's text says "left stick button" here, which is true of every
+// pad. A new text has to fit in the old one's bytes, which is why PlayStation keeps START:
+// OPTIONS is longer. Its cross is written X, as players call it.
+std::vector<uint8_t> ForLayout(std::vector<uint8_t> text, CzPadLayout layout)
+{
+    const bool nintendo = layout == CzPadLayout::Nintendo;
+    const size_t len = text.size();
+    auto isLetter = [&](size_t i) { return i < len && text[i] < 0x80 && isalpha(text[i]); };
+    // `from` standing alone, not inside a word: RESTART, or the A of "And".
+    auto swap = [&](const std::string& from, const std::string& to) {
+        for (size_t i = 0; i + from.size() <= text.size(); ++i)
+            if (memcmp(text.data() + i, from.data(), from.size()) == 0 &&
+                (i == 0 || !isLetter(i - 1)) && !isLetter(i + from.size()))
+            {
+                text.erase(text.begin() + i, text.begin() + i + from.size());
+                text.insert(text.begin() + i, to.begin(), to.end());
+                text.resize(len, 0);      // the region keeps its size, NULs at the end
+                return;
+            }
+    };
+    if (nintendo)
+        swap("START", "+");
+    swap("A", nintendo ? "B" : "X");
+    return text;
+}
+
+void AddLayouts(SwapString& s)
+{
+    s.other[0] = ForLayout(s.pad, CzPadLayout::PlayStation);
+    s.other[1] = ForLayout(s.pad, CzPadLayout::Nintendo);
+}
 std::vector<SwapString> g_swapStrings;
 std::vector<uint8_t> g_bankFp;       // first 64 bytes: the in-memory locator
 std::vector<uint8_t> g_bankHdr;      // first 4096: hit confirmation / stale check
@@ -1322,6 +1373,7 @@ bool LoadStrSwap()
         s.off = uint32_t(hit - bank.data());
         s.kb.assign(p.kb, p.kb + p.len);
         s.pad.assign(p.pad, p.pad + p.len);
+        AddLayouts(s);
         g_swapStrings.push_back(std::move(s));
     }
 
@@ -1351,6 +1403,29 @@ bool LoadStrSwap()
                                     "the label stays as booted\n", name.c_str());
                 break;
             }
+
+        // The texts that name a button and have no keyboard wording of their own. In
+        // English 10611 has one, and is the pair above.
+        const bool english = strcmp(StrBankSuffix(), "en") == 0;
+        for (uint32_t k = 0; k < n; ++k)
+        {
+            if (!(ids[k] == 10611 && !english) && ids[k] != 39600)
+                continue;
+            const auto* end = offs[k] < bank.size()
+                ? static_cast<const uint8_t*>(
+                      memchr(bank.data() + offs[k], 0, bank.size() - offs[k]))
+                : nullptr;
+            if (!end)
+                continue;
+            SwapString s;
+            s.what = "a text that names a button";
+            s.off = offs[k];
+            s.pad.assign(static_cast<const uint8_t*>(bank.data()) + offs[k], end + 1);
+            s.kb = s.pad;
+            AddLayouts(s);
+            if (s.other[0] != s.pad || s.other[1] != s.pad)
+                g_swapStrings.push_back(std::move(s));
+        }
     }
     if (g_swapStrings.empty())
         return false;
@@ -1403,16 +1478,14 @@ void ScanForStrBank(uint8_t* base)
             // The 4 KB header is NOT enough on its own: the id tables of two
             // language banks can agree for far longer than that, and a run with
             // CW_LANGUAGE set located the wrong one this way. Require that every
-            // region we intend to write currently reads one of ITS OWN two
+            // region we intend to write currently reads one of ITS OWN
             // variants — the same refuse-unknown rule the write applies.
             bool regionsAgree = remain >= g_bankHdr.size() &&
                                 memcmp(hit, g_bankHdr.data(), g_bankHdr.size()) == 0;
             if (regionsAgree)
                 for (const SwapString& str : g_swapStrings)
                 {
-                    const uint8_t* at = hit + str.off;
-                    if (memcmp(at, str.kb.data(), str.kb.size()) != 0 &&
-                        memcmp(at, str.pad.data(), str.pad.size()) != 0)
+                    if (!str.Is(hit + str.off))
                     {
                         regionsAgree = false;
                         break;
@@ -1640,7 +1713,7 @@ void DeviceWorker(uint8_t* base)
                 }
             }
             // The wordings, in every located copy of the bank. Same discipline as
-            // the texels: a region that reads NEITHER variant means the allocation
+            // the texels: a region that reads none of its variants means the allocation
             // was reused, so the whole copy is dropped and rescanned.
             auto ba = g_bankAddrs.begin();
             while (ba != g_bankAddrs.end())
@@ -1654,10 +1727,9 @@ void DeviceWorker(uint8_t* base)
                 for (const SwapString& str : g_swapStrings)
                 {
                     uint8_t* at = base + *ba + str.off;
-                    if (memcmp(at, str.kb.data(), str.kb.size()) != 0 &&
-                        memcmp(at, str.pad.data(), str.pad.size()) != 0)
+                    if (!str.Is(at))
                         continue;              // not one of ours: leave it alone
-                    const auto& v = want == DEV_KB ? str.kb : str.pad;
+                    const auto& v = str.Text(want);
                     memcpy(at, v.data(), v.size());
                     ++strWrote;
                 }
