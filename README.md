@@ -203,8 +203,8 @@ change a value and **F4** to close. The game window has to have keyboard focus.
 ## Building from source
 
 The repository contains no game data, so a build needs your own package plus
-sibling checkouts of the (patched) recompilers — the local patches are vendored
-in `tools/ci/`, and the Windows toolchain is documented in the sibling port's
+sibling checkouts of the (patched) recompilers — the patches and how to apply them
+are in [`patches/`](patches/README.md), and the Windows toolchain is documented in the sibling port's
 [windows-build-setup.md](https://github.com/wivi514/Dead_Rising_2_Case_Zero_Xenon_Recomp/blob/master/docs/windows-build-setup.md).
 The short form (Linux, after unpacking the game and regenerating `ppc/` per
 `CLAUDE.md`):
