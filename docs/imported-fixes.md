@@ -1382,7 +1382,7 @@ first-sight VS not in the dump set were removed so they re-translate with the ep
 | **Kick site, read here** | In `sub_825B6418`: mirror store `0x825B6608`, `sync`, `CP_RB_WPTR` store `0x825B6614`. Each store instruction occurs once in the image. The backport plan's `0x825B64F0` is the loop head before them, not the store |
 | **Why it applies** | The mirror is stored BEFORE the guest's barrier and the register AFTER it. x86 keeps the packets visible first either way; arm64 does not. x86 builds are unchanged |
 | **Control** | `CW_RING_WPTR_MIRROR=1` reads the mirror. It keeps the new acquire fence, which v1.1.2 did not have, so it undoes only the choice of word. The unmodified v1.1.2 binary is the stricter control |
-| **Status** | **The defect is present here. That this fix cures it is NOT YET PROVEN by runs**; it is kept on the evidence of the code |
+| **Status** | The defect is present here, and crowd runs of about two minutes no longer show it: 10 failures in 18 uncapped runs with the old read, 0 in 10 with this one. A long idle and a play session are still owed |
 
 **Runs.** M4 Pro, macOS 27.3, AutoChuck (DebugJump, RIGHT x4), `CW_VKDRAW=1`, windowed, no
 save. The new build uses the control's own `ppc/` and XenonRecomp (`14f2e00`), so generated
@@ -1395,6 +1395,7 @@ control's first, which had neither.
 | uncapped, `tools/crowd_bench.py` (section 18) | v1.1.2 control | 9 | 5 |
 | uncapped | new build, `CW_RING_WPTR_MIRROR=1` | 3 | 1 |
 | uncapped | new build, default | 4 | 0 |
+| uncapped, `tools/crowd_bench.py` | new build, default | 6 | 0 |
 | `CW_FPS_CAP=30` | new build, `CW_RING_WPTR_MIRROR=1` | 4 | 0 |
 | `CW_FPS_CAP=30` | new build, default | 4 | 0 |
 
@@ -1403,14 +1404,16 @@ control's first, which had neither.
   seven read `truncated` above 0 and ONE READ 0, so a clean counter does not rule a freeze
   out. Every full-length traced run read 0. The null read had `truncated=0`,
   happened once, and is not shown to have this cause.
-* The arms are not separated: 10 failures in 18 uncapped runs against 0 in 4 is about a 1 in 15
-  result by chance. Two uncapped runs of each arm lasted only 100 s and would miss a late
-  freeze. The run counts also mix two routes to the level (a fixed title wait, and `WAITJUMP`).
+* 10 failures in 18 uncapped runs against 0 in 10 is about a 1 in 300 result by chance. Most
+  of the old read's runs are the v1.1.2 binary (9 of 15 failed); on the new build with
+  `CW_RING_WPTR_MIRROR=1` it is 1 of 3, so the same-binary comparison alone does not separate
+  the arms. Two uncapped runs of each new-build arm lasted only 100 s, and the runs mix two
+  routes to the level (a fixed title wait, and `WAITJUMP`).
 * The 30 fps cap says nothing about the fix, because the old behaviour did not fail under it.
 * `FeProbe_Report` faults at exit in some runs of the control and of both arms. It is after the
   last frame and is not counted.
 
-**Owed:** five uncapped full-length pairs, the long idle at the title, a play session, and the
+**Owed:** more same-binary pairs with `CW_RING_WPTR_MIRROR=1`, the long idle at the title, a play session, and the
 PM4 oracles (there are no captures on this Mac). `vd.h` still calls the choice between the two
 words free, which holds only on x86. If a default run ever freezes with `truncated=1`, look
 next at the opposite direction: the read pointer and fence words are published with plain
@@ -1440,11 +1443,15 @@ saved uncapped runs (two of v1.1.2, two of the section 17 build): 27-29% of the 
 | b | 1 | 2 | 3,550 | 7.39 | 1.42 | 10.19 |
 | c | 1 | 2 | 3,588 | 7.27 | 1.36 | 9.52 |
 
-* **The noise is not small.** Across the four scored runs the crowd is the same within 2%, but
-  GPU time spans 0.67 ms (10%) and the packet walk 0.15 ms. Within set a it was 0.09 ms. Set b
-  ran beside other work; set c did not, and why it was slower is not known. Until it is, treat
-  a GPU difference under about 0.7 ms as nothing.
+* **v1.1.2 is a noisy subject.** Across its four scored runs the crowd is the same within 2%,
+  but GPU time spans 0.67 ms (10%) and the packet walk 0.15 ms. Set b ran beside other work;
+  set c did not, and why it was slower is not known.
 * No set reached three scored runs, because v1.1.2 froze in five of nine.
+* **On the section 17 build the bench repeats.** Two sets, six runs, all scored: GPU 6.70 /
+  6.76 / 6.68 and 6.85 / 6.76 / 6.73 ms, packet walk 1.17-1.23 ms, crowd 3,460-3,599 draws.
+  `compare` puts the sets 0.06 ms of GPU and 0.01 ms of packet walk apart. The runs span
+  0.17 ms of GPU time, so on this build a difference under about 0.2 ms means nothing; against
+  v1.1.2, under about 0.7 ms.
 * These frame times are paced by the display. `compare` says so. A headless run
   (`CW_NO_WINDOW=1`) has not been tried with this bench.
 * **Refusals shown to work:** a title-screen run is `INVALID`, exit 1; the five freezes are
