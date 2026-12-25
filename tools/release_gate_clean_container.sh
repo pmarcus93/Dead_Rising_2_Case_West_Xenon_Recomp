@@ -77,8 +77,8 @@ PKGFILE=${CW_GATE_PACKAGE:-$(find "$(cd "$(dirname "$0")/.." && pwd)/assets/pack
 # regenerates the KB/M prompt overlay with the C++ generator, and its fecmn.tex
 # must hash to what the PYTHON reference produced in the dev tree — the same
 # byte-identity contract the stfs extract carries. Required, not skipped-if-absent
-# (regenerate with `python3 tools/gen_kbm_icons.py` if this refuses). Case West has
-# no game_patched layer — its Visuals panel is a code hook, not a repacked asset.
+# (regenerate with `python3 tools/gen_kbm_icons.py` if this refuses). game_patched holds
+# only the main menu without its online rows; the gate below checks that it was written.
 OVERLAY_REF="$(cd "$(dirname "$0")/.." && pwd)/assets/game_kbm/data/frontend/fecmn.tex"
 [ -f "$OVERLAY_REF" ] \
     || { echo "FAIL: no $OVERLAY_REF — run tools/gen_kbm_icons.py first" >&2; exit 1; }
@@ -246,7 +246,8 @@ if CW_ROOT=/w $APP/cw_runtime --gen-overlays >/tmp/overlay.log 2>&1; then
     for f in /w/assets/game_kbm/data/frontend/fecmn.tex \
              /w/assets/game_kbm/data/frontend/str_en.bcs \
              /w/assets/game_kbm/data/frontend/ingame.big \
-             /w/assets/game_kbm/glyph_swap.bin; do
+             /w/assets/game_kbm/glyph_swap.bin \
+             /w/assets/game_patched/data/frontend/mainmenu.big; do
         [ -f "$f" ] || { echo "    overlay output MISSING: $f"; ok=0; }
     done
     # The byte-identity spot check against the Python reference in the dev tree:

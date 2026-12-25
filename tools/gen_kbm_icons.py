@@ -49,7 +49,7 @@ to EXACTLY it — one layout record then serves both overlay states. (An earlier
 version of this paragraph said the game only reaches the loose file because
 gen_pc_options.py evicts a nested preload4.big copy — that is a CASE ZERO fact
 that does not transfer: this title reads the frontend banks LOOSE, no
-game_patched layer exists in this tree, and the icons demonstrably render
+game_patched copy of them exists in this tree, and the icons demonstrably render
 without any eviction. Retracted in place, gotcha 13.)
 
 GATES (all run every time, all fatal):

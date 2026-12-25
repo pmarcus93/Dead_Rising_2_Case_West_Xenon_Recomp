@@ -1729,6 +1729,73 @@ LOCKED and names it.
 frame cap from the panel; dropping a package; a 16:10 screen; Windows and Linux builds. The
 commits of this section were built together, not one by one.
 
+## §23: Case Zero's main menu without the online rows (2026-12-25)
+
+| | |
+|---|---|
+| **Source** | Case Zero Recomp Forward `111c4ab`. `ed26c2c` for the encoder part only. `e8126aa` removed a row that Case Zero had added itself, so there was nothing to take |
+| **Change** | JOIN CO-OP GAME, LEADERBOARDS and ACHIEVEMENTS leave the main menu |
+| **Why** | The first two need the online service, which is not planned here. The third asks for a screen that only an Xbox 360 has |
+| **Files** | `tools/patch_title_menu.py` is the reference, `RewriteTitle` in `runtime/host/overlay_gen.cpp` the port. Generator version 4 |
+| **Control** | `CW_NO_PATCHED_ASSETS=1` shows the shipped menu. It also turns the key prompt files off |
+| **Status** | The files are proven below. **The menu has not been seen in the game yet** |
+
+The rows are this game's own, read from its `title.txt` in `mainmenu.big`:
+
+| row | shipped Y | new Y |
+|---|---|---|
+| StartGame | 0.48611 | 0.48611 |
+| JoinGame | 0.54167 | removed |
+| Pictures | 0.59722 | 0.54167 |
+| Leaderboard | 0.65278 | removed |
+| Achievements | 0.70833 | removed |
+| Options | 0.76389 | 0.59722 |
+| TrialUnlock | 0.81944 | 0.65278 |
+| ExitToArcade | 0.87499 | 0.70833 |
+
+The focus chain is StartGame, Pictures, Options, then TrialUnlock and ExitToArcade as shipped.
+Two hidden debug rows above StartGame are unchanged.
+
+**The game's code does not look the removed rows up.** Widgets are found by a hash of their name
+(`sub_827815D0`, times 33 then XOR).
+
+* `Leaderboard` (`9F455B81`) is not in the image as a string, a hash or an immediate.
+* `Achievements` is hashed once at startup into `82A75000`. Its only two readers, `sub_824F7CB8`
+  (main menu) and `sub_824FEB50` (pause menu), compare it with the action of a pressed row.
+* `JoinGame` is also the name of a screen. Its three uses are the screen table (`824B0BD8`),
+  opening that screen (`sub_824E48B0`) and the action of the pressed row (`sub_824F7CB8`).
+* The title screen looks up StartGame, DebugEnter, DebugJump, TrialUnlock and ExitToArcade
+  (`sub_824C8220`, `sub_824C7E68`) and does not test the first, fourth and fifth for null. All
+  stay. On a full game it hides TrialUnlock and copies that row's Y to ExitToArcade, so the menu
+  closes up by itself and EXIT GAME is drawn at 0.65278.
+
+**What differs from Case Zero:**
+
+* The file goes to a new `assets/game_patched`, which the VFS already served. In `game_kbm` the
+  menu would change back when the key prompts are off. So `CW_NO_NATIVE_KBM=1` no longer skips
+  the generator.
+* The archive is padded to its shipped 17,542 bytes, so `layout.bin` is not touched. That is how
+  this port already treats `fecmn.tex`.
+* The text is 34,403 bytes, over one 32 KB chunk, so the encoder needed the multi-chunk option.
+  The shipped entry has two chunks too, and the game reads this archive as a loose file.
+
+**Checks,** on the real generator source built alone, with the output in a scratch folder:
+
+| check | result |
+|---|---|
+| C++ and Python `mainmenu.big` | identical, SHA-256 `4f70537e...` |
+| Archive read back | 8 entries; the other 7 are byte-identical to the shipped ones |
+| `title.txt` decoded again | 41,717 to 34,403 bytes; only the rows, links and Y values above differ |
+| `game_kbm` from generators 3 and 4 | identical, except the version stamp |
+| Generator 4 over a generator 3 install | asks to regenerate, then equals a fresh install |
+| An archive that is already patched, given as the shipped one | refused by both, nothing written |
+
+**Left alone:** the pause menu has its own Friends, LeaderBoards and Achievements rows. The unused
+`Demo` menu in `title.txt` keeps its JOIN row: only the `enable_e3_demo_experience` setting shows
+it, and no text file in the game's archives sets that.
+
+**Owed:** a look at the main menu in the game, with keyboard and with pad.
+
 ## 24. The draw thread does less per frame (2026-12-25)
 
 From Case Zero Recomp Forward #4: `3a2fe71` and `0db0ebe`, each with its part of the review fix

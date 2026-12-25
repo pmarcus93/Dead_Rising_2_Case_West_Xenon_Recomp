@@ -1,7 +1,7 @@
 // See overlay_gen.h for why this exists. This file is a LINE-FOR-LINE port of the
-// Python generator — tools/gen_kbm_icons.py (which itself borrows
-// tools/gen_pc_options.py's .big reader/writer and LZX encoder) — and its contract
-// is BYTE IDENTITY with it: same inputs, same output files, same bytes. Where a
+// Python generators — tools/gen_kbm_icons.py and tools/patch_title_menu.py (which
+// borrow tools/gen_pc_options.py's .big reader/writer and LZX encoder) — and its contract
+// is BYTE IDENTITY with them: same inputs, same output files, same bytes. Where a
 // choice looks arbitrary (an iteration order, a tie-break in the Huffman
 // package-merge) it is the Python's choice, kept so the identity gate stays exact.
 // Read the Python first for the WHY of every transform: it carries the part-60/
@@ -17,9 +17,10 @@
 // The LZX encoder, the .big machinery, the .bcs helpers and the fecmn.tex
 // container model are Case Zero's runtime/host/overlay_gen.cpp verbatim (their
 // release §0, gated byte-identical against the same Python lineage there). The
-// layers on top are Case West's own: no game_patched (this title's Visuals panel
-// is a code hook and its banks are read loose), a size-pinned str_en.bcs with ONE
-// "PRESS START" spelling, and the camera-bar glyph retarget in ingame.big.
+// layers on top are Case West's own: a game_patched that holds ONE file, the main menu
+// without its online rows (this title's Visuals panel is a code hook and its banks are
+// read loose), a size-pinned str_en.bcs with ONE "PRESS START" spelling, and the
+// camera-bar glyph retarget in ingame.big.
 //
 // Error discipline: the Python is assert-dense on purpose (every container model
 // mismatch is a hard stop, never a skip). The port keeps that with an internal
@@ -859,14 +860,15 @@ Bytes RebuildTexBank(const Bytes& data, const std::vector<TexEntry>& entries,
 }
 
 // ---------------------------------------------------------------------------
-// The layer
+// The layers
 // ---------------------------------------------------------------------------
 
 struct Paths
 {
-    fs::path game;  // assets/game
-    fs::path kbm;   // assets/game_kbm
-    fs::path chips; // the shipped key-cap texel blobs, or empty if absent
+    fs::path game;    // assets/game
+    fs::path kbm;     // assets/game_kbm
+    fs::path patched; // assets/game_patched
+    fs::path chips;   // the shipped key-cap texel blobs, or empty if absent
 };
 
 fs::path FindChipsDir()
@@ -886,8 +888,180 @@ Paths MakePaths()
     Paths p;
     p.game = HostPaths::Game();
     p.kbm = p.game.parent_path() / (p.game.filename().string() + "_kbm");
+    p.patched = p.game.parent_path() / (p.game.filename().string() + "_patched");
     p.chips = FindChipsDir();
     return p;
+}
+
+// --- assets/game_patched: the main menu (tools/patch_title_menu.py) ---------
+
+std::string Strip(const std::string& s)
+{
+    const size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos)
+        return "";
+    return s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1);
+}
+
+std::vector<std::string> SplitLines(const std::string& text)
+{
+    std::vector<std::string> lines;
+    size_t start = 0;
+    for (size_t i = 0; i <= text.size(); ++i)
+        if (i == text.size() || text[i] == '\n')
+        {
+            lines.push_back(text.substr(start, i - start));
+            start = i + 1;
+        }
+    return lines;
+}
+
+std::string JoinLines(const std::vector<std::string>& lines)
+{
+    std::string out;
+    for (size_t i = 0; i < lines.size(); ++i)
+    {
+        if (i)
+            out += '\n';
+        out += lines[i];
+    }
+    return out;
+}
+
+struct BlockSpan
+{
+    size_t header, open, close;
+};
+
+// A `cFEButton <name>` row, by brace counting: the Python's find_block.
+BlockSpan FindRow(const std::vector<std::string>& lines, const std::string& name)
+{
+    const std::string header = "cFEButton " + name;
+    for (size_t i = 0; i + 1 < lines.size(); ++i)
+    {
+        if (Strip(lines[i]) != header)
+            continue;
+        if (Strip(lines[i + 1]) != "{")
+            Refuse("title.txt: no brace after " + header);
+        int depth = 0;
+        for (size_t j = i + 1; j < lines.size(); ++j)
+        {
+            const std::string s = Strip(lines[j]);
+            if (s == "{")
+                ++depth;
+            else if (s == "}" && --depth == 0)
+                return {i, i + 1, j};
+        }
+        Refuse("title.txt: unclosed " + header);
+    }
+    Refuse("title.txt: no " + header + " row");
+}
+
+// Line index of `key=` at depth 1 of the block (its own field, not a child's).
+size_t BlockField(const std::vector<std::string>& lines, const BlockSpan& sp,
+                  const std::string& key)
+{
+    int depth = 0;
+    for (size_t i = sp.open; i <= sp.close; ++i)
+    {
+        const std::string s = Strip(lines[i]);
+        if (s == "{")
+            ++depth;
+        else if (s == "}")
+            --depth;
+        else if (depth == 1 && s.rfind(key + "=", 0) == 0)
+            return i;
+    }
+    Refuse("title.txt: no " + key + "= in the block at line " + std::to_string(sp.open));
+}
+
+// The shipped rows' Y values, top to bottom, from StartGame to ExitToArcade. Copied, not
+// computed, so a diff against the shipped file shows only values the title already uses.
+const char* const kSlotY[] = {"0.48611", "0.54167", "0.59722", "0.65278",
+                              "0.70833", "0.76389", "0.81944", "0.87499"};
+
+// title.txt without the JOIN CO-OP GAME, LEADERBOARDS and ACHIEVEMENTS rows.
+// tools/patch_title_menu.py is the reference and says why they go and why the title's
+// code does not miss them.
+std::string RewriteTitle(const std::string& text)
+{
+    std::vector<std::string> lines = SplitLines(text);
+    auto field = [&](const char* name, const char* key, const std::string& from,
+                     const std::string& to) {
+        std::string& line = lines[BlockField(lines, FindRow(lines, name), key)];
+        if (line != std::string(key) + "=" + from)
+            Refuse(std::string("title.txt: ") + name + ": " + line +
+                   " is not the shipped " + key + "=" + from);
+        line = std::string(key) + "=" + to;
+    };
+    field("StartGame", "onDown", "\"FOC:JoinGame\"", "\"FOC:Pictures\"");
+    field("Pictures", "onUp", "\"FOC:JoinGame\"", "\"FOC:StartGame\"");
+    field("Pictures", "onDown", "\"FOC:Leaderboard\"", "\"FOC:Options\"");
+    field("Options", "onUp", "\"FOC:Achievements\"", "\"FOC:Pictures\"");
+
+    const struct { const char* name; int from, to; } moves[] = {
+        {"Pictures", 2, 1}, {"Options", 5, 2}, {"TrialUnlock", 6, 3}, {"ExitToArcade", 7, 4}};
+    for (const auto& m : moves)
+        field(m.name, "Y", kSlotY[m.from], kSlotY[m.to]);
+
+    const char* const removed[] = {"JoinGame", "Leaderboard", "Achievements"};
+    for (const char* name : removed)
+    {
+        const BlockSpan row = FindRow(lines, name);
+        lines.erase(lines.begin() + row.header, lines.begin() + row.close + 1);
+    }
+    const std::string out = JoinLines(lines);
+    for (const char* name : removed)
+        if (out.find(std::string("\"FOC:") + name + "\"") != std::string::npos)
+            Refuse(std::string("title.txt: something still points at ") + name);
+    return out;
+}
+
+void GeneratePatchedLayer(const Paths& p)
+{
+    // Always from the package's copy, never from this layer's own earlier output.
+    BigArchive a = ReadBig(p.game / "data" / "frontend" / "mainmenu.big");
+    const BigArchive shipped = a;
+    BigEntry* title = nullptr;
+    for (BigEntry& e : a.entries)
+        if (e.name == "title.txt")
+            title = &e;
+    if (!title)
+        Refuse("mainmenu.big: no title.txt entry");
+    const Bytes text = LzxDecodeEntry(title->stored, "title.txt");
+    if (text.size() != title->size2)
+        Refuse("title.txt: not the size its archive entry says");
+    const std::string rewritten = RewriteTitle(std::string(text.begin(), text.end()));
+    const Bytes data(rewritten.begin(), rewritten.end());
+    // Two chunks, like the shipped entry: the text is still over 32 KB.
+    title->stored = LzxEncodeStream(data, true);
+    VerifyEncodedStream(title->stored, data, "title.txt");
+    title->size2 = uint32_t(data.size());
+    const Bytes wanted = title->stored;
+
+    // THE SIZE PIN: layout.bin fixes this archive's size and the loader reads by that
+    // size, so the archive is padded to exactly it, as fecmn.tex is below.
+    Bytes out = BuildBig(a, 4);
+    if (out.size() > shipped.raw.size())
+        Refuse("mainmenu.big GATE FAILED: " + std::to_string(out.size()) +
+               " bytes does not fit the shipped " + std::to_string(shipped.raw.size()) +
+               " that layout.bin pins");
+    out.resize(shipped.raw.size(), 0);
+    PutLE32(out.data() + 8, uint32_t(out.size())); // total_size == file size
+
+    // Read it back the way the runtime will: only title.txt may differ.
+    const BigArchive check = ParseBig(out, "mainmenu.big (rebuilt)");
+    if (check.entries.size() != shipped.entries.size())
+        Refuse("mainmenu.big repack changed the entry count");
+    for (size_t i = 0; i < check.entries.size(); ++i)
+    {
+        const BigEntry& was = shipped.entries[i];
+        const BigEntry& is = check.entries[i];
+        if (is.name != was.name || is.hash != was.hash ||
+            is.stored != (was.name == "title.txt" ? wanted : was.stored))
+            Refuse("mainmenu.big: repack failed on " + was.name);
+    }
+    WriteFileBytes(p.patched / "data" / "frontend" / "mainmenu.big", out);
 }
 
 // --- the camera-bar glyph retarget (gen_kbm_icons.py patch_camera_layout) ---
@@ -1222,13 +1396,14 @@ void GenerateKbmLayer(const Paths& p,
 // art change (re-export tools/release/kbm_chips with gen_kbm_icons.py
 // --export-chips in the same commit): a shipped update must not keep serving a
 // player's stale banks (the gotcha-13 shape, on disk).
-constexpr int kGeneratorVersion = 3; // 1: first Case West generator (26 glyphs,
+constexpr int kGeneratorVersion = 4; // 1: first Case West generator (26 glyphs,
                                      //    camera bar, pinned str_en.bcs)
                                      // 2: id-4049 MASH in every language bank
                                      // 3: x_button_ig/RTbutton_ig keep the bank's
                                      //    stock art (identical chips made them
                                      //    indistinguishable to the device-follow
                                      //    scanner; Case Zero fe775c0)
+                                     // 4: the main menu without its online rows
 
 fs::path StampPath(const Paths& p)
 {
@@ -1260,6 +1435,7 @@ bool OutputsCurrent(const Paths& p)
                                                      // ride the version stamp
         p.kbm / "data" / "frontend" / "ingame.big",
         p.kbm / "glyph_swap.bin",
+        p.patched / "data" / "frontend" / "mainmenu.big",
     };
     for (const fs::path& w : wanted)
         if (!fs::exists(w, ec))
@@ -1281,10 +1457,11 @@ bool WantedAtBoot()
 {
     if (EnvSet("CW_NO_OVERLAY_GEN"))
         return false;
-    // These two asked for the shipped data / the pad input path; do not spend a
-    // first-run generating files that run will then ignore (vfs.cpp gates the
-    // overlay's USE on the same switches).
-    if (std::getenv("CW_NO_PATCHED_ASSETS") || std::getenv("CW_NO_NATIVE_KBM"))
+    // This one asked for the shipped data: do not spend a first run generating files that
+    // the run will then ignore (vfs.cpp gates their USE on the same switch).
+    // CW_NO_NATIVE_KBM is not tested any more: it turns off the key prompts, but the main
+    // menu's layer serves pad players too.
+    if (std::getenv("CW_NO_PATCHED_ASSETS"))
         return false;
     const Paths p = MakePaths();
     std::error_code ec;
@@ -1303,6 +1480,9 @@ bool Generate(const std::function<void(const char*, float)>& progress, std::stri
         if (p.chips.empty())
             Refuse("kbm_chips not found beside the executable or in tools/release — "
                    "keyboard prompt icons cannot be generated");
+        if (progress)
+            progress("PREPARING MENUS", 0.0f);
+        GeneratePatchedLayer(p);
         GenerateKbmLayer(p, progress);
         // The stamp is written LAST: a failed run leaves no stamp, so the next
         // boot tries again rather than trusting a half-written layer.
