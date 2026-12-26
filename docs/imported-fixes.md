@@ -2067,3 +2067,46 @@ resumes. The game served the keyboard version. The pad-only version holds the sa
 not run by itself.
 
 **Owed:** Windows and Linux.
+
+## §29: The storage device prompts are hidden (Case Zero #48: `9ed4b20`), 2026-12-25
+
+| | |
+|---|---|
+| **Change** | "Select storage device" is gone from the file selection screen and from Help & Options, opened from the title or the pause menu. Its button does nothing there |
+| **Why** | The console could save to a hard disk or a memory unit. There is one place for saves here |
+| **Files** | `runtime/cpu/storage_device_button.cpp` |
+| **Control** | `CW_STORAGE_DEVICE_BUTTON=1` brings the prompts and the button back |
+
+The addresses are this game's own:
+
+| | Case Zero | here | how it was matched |
+|---|---|---|---|
+| File selection, setup | `824D8ED0` | `824C8588` | same instructions, only match; looks up `w_button_device` |
+| File selection, buttons | `825027F0` | `824F8720` | same slot (12) of the same class table |
+| Options, setup | `824D6600` | `824C5C08` | same slot (18); looks up `button_select_storage_device` |
+| Options, buttons | `825002C0` | `824E24A8` | same instructions, only match; same slot (23) |
+| Pause menu, setup | `824CEA18` | `824C0128` | looks up `button_changestorage` |
+| Pause menu, its prompt | `+448` | `+456` | where that lookup is stored |
+
+**What differs from Case Zero:**
+
+* The file hooks the Options setup itself. Case Zero does it from its PC options file, which already
+  hooked that function; nothing here did.
+* Case Zero clears the caller's return address before it calls game code. That matters only with the
+  recompiler's `skip_lr`, which is off here. **Add it back if `skip_lr` is turned on.**
+* `sub_824F8720` is written differently: Y can open a warning first. It still leads only to the same
+  choice of device.
+
+**Checked on an M4 Pro, macOS, 30 fps cap, MSAA off:** three runs of 89 to 175 s, each with 0 guest
+faults and 0 missing shaders.
+
+| Screen | Default | `CW_STORAGE_DEVICE_BUTTON=1` |
+|---|---|---|
+| Options from the title | no prompt; Y does nothing | "Select storage device" is shown |
+| File selection | no prompt; Y does nothing | "Device selector" is shown |
+| Options from the pause menu | no prompt, "Select" stays; Y does nothing; going back and resuming work | not run |
+
+Y shows nothing in the control runs either, because the runtime has no device picker to open. So the
+pictures prove that the prompts are hidden, not that the button is blocked.
+
+**Owed:** Windows and Linux.
