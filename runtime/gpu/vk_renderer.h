@@ -105,6 +105,11 @@ void VkRenderer_RequestRenderScale(uint32_t scale);
 // as the scale form applies. Callable from any thread.
 void VkRenderer_RequestInternalRes(uint32_t w, uint32_t h);
 
+// The internal resolution this run renders at, or is about to at the next frame boundary.
+// 0x0 before the renderer has decided one: asking never decides it. The settings menu
+// compares its row against this, so a row cannot claim a size that is not running.
+void VkRenderer_RunningInternalRes(uint32_t* w, uint32_t* h);
+
 // RT stage 2 (part 64): true when the device was created with ray query (probe
 // passed and CW_VK_RT did not veto). The settings panel's RT SHADOWS row consults
 // it to show UNSUPPORTED and refuse to move — a row that pretends is the gamma
@@ -123,6 +128,10 @@ float VkRenderer_WideFovFactor();
 // The EDRAM sample count this run is rendering with (1/2/4; 0 before init) — part
 // 108's panel row compares the persisted setting against it.
 int VkRenderer_MsaaSamples();
+// The refresh period the presentation engine reports for the swapchain's display, in
+// ns (VK_EXT_present_timing / VK_GOOGLE_display_timing, read by present pacing); 0 when
+// neither extension is up or nothing has been read yet. Any thread.
+uint64_t VkRenderer_PresentRefreshNs();
 
 // ===================================================================================
 // Phase C (the D3D pivot): the SAME renderer driven from the API line

@@ -234,9 +234,9 @@ std::string VfsResolveExisting(const std::string& guestPath)
     }
 
     // THE PATCHED-ASSET OVERLAY (part 60). assets/game_patched/ mirrors the package
-    // tree and holds the files tools/gen_pc_options.py generates — the repacked
-    // fecmn.big whose options_pc.txt is rewritten for the resurrected PC options
-    // screen, and the string banks with our added value strings. A file that exists
+    // tree. Here it holds two files, the main menu (mainmenu.big) and the pause menu
+    // (ingame.big) without their online rows, from host/overlay_gen.cpp and
+    // tools/patch_title_menu.py and patch_pause_menu.py. A file that exists
     // there wins over the shipped one; everything else falls through untouched.
     //
     // The overlay keys on the TRANSLATED path so it composes with both the `game:`

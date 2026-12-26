@@ -89,13 +89,16 @@
 // be a known function start. Any mismatch declines the whole feature loudly.
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -106,6 +109,8 @@
 #include "../kernel/memory.h"
 #include "../host/host_paths.h"
 #include "../host/settings.h"
+#include "../host/settings_menu.h"
+#include "../host/window.h"
 #include "kbm_default_map.h"
 #include "native_kbm.h"
 #include "thread_budget.h"
@@ -1065,7 +1070,14 @@ PPC_FUNC(sub_82801A90)
 // re-verified before every write; a stale address is dropped for rescan).
 namespace
 {
+// What the prompts show: key caps, or a pad's buttons in one of the three layouts. The pad
+// values are DEV_KB + CzPadLayout, so Xbox (the game's own art) is 1.
 enum { DEV_KB = 0, DEV_PAD = 1 };
+constexpr int kPadLayouts = 3;
+constexpr const char* kArtNames[] = { "KEYBOARD", "PAD (Xbox)", "PAD (PlayStation)",
+                                      "PAD (Nintendo)" };
+int PadArt(CzPadLayout layout) { return DEV_KB + int(layout); }
+static_assert(int(CzPadLayout::Xbox) == DEV_PAD && int(CzPadLayout::Nintendo) == kPadLayouts);
 std::atomic<int> g_wantedDevice{ DEV_KB };
 std::atomic<bool> g_deviceWorkerUp{ false };
 
@@ -1086,11 +1098,62 @@ struct SwapGlyph
                                     // record beside them), so it cannot identify a
                                     // copy. Kept because the file format carries it.
     std::vector<uint8_t> padTex, kbTex;
+    // Our art for the other pads (tools/gen_pad_icons.py), by layout after Xbox. Empty
+    // where a layout has none: the Xbox art stays, which is right for a D-pad.
+    std::vector<uint8_t> otherTex[kPadLayouts - 1];
+    const std::vector<uint8_t>& Art(int device) const
+    {
+        if (device == DEV_KB)
+            return kbTex;
+        if (device > DEV_PAD && !otherTex[device - DEV_PAD - 1].empty())
+            return otherTex[device - DEV_PAD - 1];
+        return padTex;
+    }
+    // Whether these bytes are this glyph in any of its arts.
+    bool Is(const uint8_t* texels) const
+    {
+        for (int d = DEV_KB; d <= DEV_KB + kPadLayouts; ++d)
+            if (memcmp(texels, Art(d).data(), Art(d).size()) == 0)
+                return true;
+        return false;
+    }
     std::vector<uint32_t> addrs;
     bool kbShared = false;          // another entry has byte-identical keyboard art
 };
 size_t g_kbAmbiguousRefusals = 0;   // claims denied by the kbShared guard
 std::vector<SwapGlyph> g_swapGlyphs;
+
+// tools/release/pad_chips/<layout>/<glyph>.dxt: finished texels, ours, so nothing has to be
+// generated on the player's machine. Beside the executable in a release, like kbm_chips.
+void LoadPadArt()
+{
+    std::error_code ec;
+    std::filesystem::path root = HostPaths::ShippedDir() / "pad_chips";
+    if (!std::filesystem::is_directory(root, ec))
+        root = HostPaths::Root() / "tools" / "release" / "pad_chips";
+    constexpr const char* kDirs[kPadLayouts - 1] = { "playstation", "nintendo" };
+    for (int i = 0; i < kPadLayouts - 1; ++i)
+    {
+        size_t loaded = 0;
+        for (SwapGlyph& g : g_swapGlyphs)
+        {
+            std::ifstream f(root / kDirs[i] / (g.name + ".dxt"), std::ios::binary);
+            if (!f)
+                continue;
+            std::vector<uint8_t> tex{ std::istreambuf_iterator<char>(f), {} };
+            // A wrong size would write past the texture it replaces.
+            if (tex.size() != g.padTex.size())
+            {
+                fprintf(stderr, "[kbm] pad art %s/%s is %zu bytes, the glyph %zu: ignored\n",
+                        kDirs[i], g.name.c_str(), tex.size(), g.padTex.size());
+                continue;
+            }
+            g.otherTex[i] = std::move(tex);
+            ++loaded;
+        }
+        fprintf(stderr, "[kbm] pad art: %zu %s glyphs\n", loaded, kDirs[i]);
+    }
+}
 
 bool LoadGlyphSwap()
 {
@@ -1185,7 +1248,57 @@ struct SwapString
     const char* what;
     uint32_t off;                    // offset of the region inside the bank file
     std::vector<uint8_t> kb, pad;    // both variants, same region length
+    std::vector<uint8_t> other[kPadLayouts - 1];   // PlayStation, Nintendo; empty = as pad
+    const std::vector<uint8_t>& Text(int device) const
+    {
+        if (device == DEV_KB)
+            return kb;
+        if (device > DEV_PAD && !other[device - DEV_PAD - 1].empty())
+            return other[device - DEV_PAD - 1];
+        return pad;
+    }
+    bool Is(const uint8_t* region) const
+    {
+        for (int d = DEV_KB; d <= DEV_KB + kPadLayouts; ++d)
+            if (memcmp(region, Text(d).data(), Text(d).size()) == 0)
+                return true;
+        return false;
+    }
 };
+
+// THE TEXTS THAT NAME A BUTTON, on a pad that is not an Xbox pad. Two in the whole bank (a
+// census of this game's six languages): PRESS START, and "press A to continue" after a pad
+// is unplugged. The dodge roll's text says "left stick button" here, which is true of every
+// pad. A new text has to fit in the old one's bytes, which is why PlayStation keeps START:
+// OPTIONS is longer. Its cross is written X, as players call it.
+std::vector<uint8_t> ForLayout(std::vector<uint8_t> text, CzPadLayout layout)
+{
+    const bool nintendo = layout == CzPadLayout::Nintendo;
+    const size_t len = text.size();
+    auto isLetter = [&](size_t i) { return i < len && text[i] < 0x80 && isalpha(text[i]); };
+    // `from` standing alone, not inside a word: RESTART, or the A of "And".
+    auto swap = [&](const std::string& from, const std::string& to) {
+        for (size_t i = 0; i + from.size() <= text.size(); ++i)
+            if (memcmp(text.data() + i, from.data(), from.size()) == 0 &&
+                (i == 0 || !isLetter(i - 1)) && !isLetter(i + from.size()))
+            {
+                text.erase(text.begin() + i, text.begin() + i + from.size());
+                text.insert(text.begin() + i, to.begin(), to.end());
+                text.resize(len, 0);      // the region keeps its size, NULs at the end
+                return;
+            }
+    };
+    if (nintendo)
+        swap("START", "+");
+    swap("A", nintendo ? "B" : "X");
+    return text;
+}
+
+void AddLayouts(SwapString& s)
+{
+    s.other[0] = ForLayout(s.pad, CzPadLayout::PlayStation);
+    s.other[1] = ForLayout(s.pad, CzPadLayout::Nintendo);
+}
 std::vector<SwapString> g_swapStrings;
 std::vector<uint8_t> g_bankFp;       // first 64 bytes: the in-memory locator
 std::vector<uint8_t> g_bankHdr;      // first 4096: hit confirmation / stale check
@@ -1260,6 +1373,7 @@ bool LoadStrSwap()
         s.off = uint32_t(hit - bank.data());
         s.kb.assign(p.kb, p.kb + p.len);
         s.pad.assign(p.pad, p.pad + p.len);
+        AddLayouts(s);
         g_swapStrings.push_back(std::move(s));
     }
 
@@ -1289,6 +1403,29 @@ bool LoadStrSwap()
                                     "the label stays as booted\n", name.c_str());
                 break;
             }
+
+        // The texts that name a button and have no keyboard wording of their own. In
+        // English 10611 has one, and is the pair above.
+        const bool english = strcmp(StrBankSuffix(), "en") == 0;
+        for (uint32_t k = 0; k < n; ++k)
+        {
+            if (!(ids[k] == 10611 && !english) && ids[k] != 39600)
+                continue;
+            const auto* end = offs[k] < bank.size()
+                ? static_cast<const uint8_t*>(
+                      memchr(bank.data() + offs[k], 0, bank.size() - offs[k]))
+                : nullptr;
+            if (!end)
+                continue;
+            SwapString s;
+            s.what = "a text that names a button";
+            s.off = offs[k];
+            s.pad.assign(static_cast<const uint8_t*>(bank.data()) + offs[k], end + 1);
+            s.kb = s.pad;
+            AddLayouts(s);
+            if (s.other[0] != s.pad || s.other[1] != s.pad)
+                g_swapStrings.push_back(std::move(s));
+        }
     }
     if (g_swapStrings.empty())
         return false;
@@ -1341,16 +1478,14 @@ void ScanForStrBank(uint8_t* base)
             // The 4 KB header is NOT enough on its own: the id tables of two
             // language banks can agree for far longer than that, and a run with
             // CW_LANGUAGE set located the wrong one this way. Require that every
-            // region we intend to write currently reads one of ITS OWN two
+            // region we intend to write currently reads one of ITS OWN
             // variants — the same refuse-unknown rule the write applies.
             bool regionsAgree = remain >= g_bankHdr.size() &&
                                 memcmp(hit, g_bankHdr.data(), g_bankHdr.size()) == 0;
             if (regionsAgree)
                 for (const SwapString& str : g_swapStrings)
                 {
-                    const uint8_t* at = hit + str.off;
-                    if (memcmp(at, str.kb.data(), str.kb.size()) != 0 &&
-                        memcmp(at, str.pad.data(), str.pad.size()) != 0)
+                    if (!str.Is(hit + str.off))
                     {
                         regionsAgree = false;
                         break;
@@ -1388,16 +1523,17 @@ size_t DiscriminatingOffset(const SwapGlyph& g)
 }
 
 // Confirm a candidate slice hit at `hit` (the slice sits `po` bytes into the
-// texture) by a FULL compare against either art set, and record it once.
+// texture) by a FULL compare against the glyph's arts, and record it once. The scan only
+// looks for the keyboard and Xbox arts, the two a texture can be loaded with; the others
+// exist only where this file wrote them, at addresses it already holds.
 bool ConfirmGlyphAt(uint8_t* base, SwapGlyph& g, size_t po, const uint8_t* hit)
 {
     if (size_t(hit - base) < po)
         return false;
     const uint8_t* texBase = hit - po;
-    const bool isPad = memcmp(texBase, g.padTex.data(), g.padTex.size()) == 0;
-    const bool isKb = !isPad && memcmp(texBase, g.kbTex.data(), g.kbTex.size()) == 0;
-    if (!isPad && !isKb)
+    if (!g.Is(texBase))
         return false;
+    const bool isKb = memcmp(texBase, g.kbTex.data(), g.kbTex.size()) == 0;
     if (isKb && g.kbShared)
     {
         ++g_kbAmbiguousRefusals;   // see LoadGlyphSwap: this art names two glyphs
@@ -1562,23 +1698,22 @@ void DeviceWorker(uint8_t* base)
                 auto it = g.addrs.begin();
                 while (it != g.addrs.end())
                 {
-                    // still one of the two art sets? anything else means the
+                    // still one of this glyph's arts? anything else means the
                     // allocation was reused — drop it for rescan.
-                    if (memcmp(base + *it, g.kbTex.data(), g.kbTex.size()) != 0 &&
-                        memcmp(base + *it, g.padTex.data(), g.padTex.size()) != 0)
+                    if (!g.Is(base + *it))
                     {
                         it = g.addrs.erase(it);
                         ++stale;
                         continue;
                     }
-                    const auto& tex = want == DEV_PAD ? g.padTex : g.kbTex;
+                    const auto& tex = g.Art(want);
                     memcpy(base + *it, tex.data(), tex.size());
                     ++wrote;
                     ++it;
                 }
             }
             // The wordings, in every located copy of the bank. Same discipline as
-            // the texels: a region that reads NEITHER variant means the allocation
+            // the texels: a region that reads none of its variants means the allocation
             // was reused, so the whole copy is dropped and rescanned.
             auto ba = g_bankAddrs.begin();
             while (ba != g_bankAddrs.end())
@@ -1592,10 +1727,9 @@ void DeviceWorker(uint8_t* base)
                 for (const SwapString& str : g_swapStrings)
                 {
                     uint8_t* at = base + *ba + str.off;
-                    if (memcmp(at, str.kb.data(), str.kb.size()) != 0 &&
-                        memcmp(at, str.pad.data(), str.pad.size()) != 0)
+                    if (!str.Is(at))
                         continue;              // not one of ours: leave it alone
-                    const auto& v = want == DEV_PAD ? str.pad : str.kb;
+                    const auto& v = str.Text(want);
                     memcpy(at, v.data(), v.size());
                     ++strWrote;
                 }
@@ -1643,20 +1777,28 @@ void DeviceWorker(uint8_t* base)
         }
         applied = want;
         fprintf(stderr, "[kbm] prompt art -> %s (%zu copies swapped, %zu wording(s)%s)\n",
-                want == DEV_PAD ? "PAD" : "KEYBOARD", wrote, strWrote,
+                kArtNames[want], wrote, strWrote,
                 stale ? ", stale addresses dropped" : "");
     }
 }
 } // namespace
 
+static std::atomic<bool> g_lastInputPad{ false };
+
+bool NativeKbm_LastInputIsPad()
+{
+    return g_lastInputPad.load(std::memory_order_relaxed);
+}
+
 void NativeKbm_NoteDeviceInput(bool pad)
 {
+    g_lastInputPad.store(pad, std::memory_order_relaxed);
     if (!NativeKbm_Active())
         return;
     static const bool promptsOff = getenv("CW_NO_KB_PROMPTS") != nullptr;
     if (promptsOff)
         return;
-    const int want = pad ? DEV_PAD : DEV_KB;
+    const int want = pad ? PadArt(Host_PadLayout()) : DEV_KB;
     if (g_wantedDevice.exchange(want, std::memory_order_release) != want ||
         !g_deviceWorkerUp.load(std::memory_order_acquire))
     {
@@ -1666,6 +1808,8 @@ void NativeKbm_NoteDeviceInput(bool pad)
             if (!haveGlyphs)
                 fprintf(stderr, "[kbm] glyph_swap.bin missing/bad — prompt art "
                                 "stays as booted\n");
+            else
+                LoadPadArt();
             // The wordings are independent of the art: a bank without the texel
             // sidecar still follows the device, and vice versa.
             const bool haveStrings = LoadStrSwap();
@@ -1783,18 +1927,9 @@ void NativeKbm_PanelKeyLevel(uint16_t vk, bool down)
     // lived inside PushKey, whose gating suppressed the release of the very
     // ENTER that opened the panel: the A bit stuck on and the selected row
     // stepped by itself (the operator's report).
-    uint32_t bit = 0;
-    switch (vk)
-    {
-        case 0x26: bit = 0x0001; break;   // up    -> XI_DPAD_UP
-        case 0x28: bit = 0x0002; break;   // down  -> XI_DPAD_DOWN
-        case 0x25: bit = 0x0004; break;   // left  -> XI_DPAD_LEFT
-        case 0x27: bit = 0x0008; break;   // right -> XI_DPAD_RIGHT
-        case 0x0D: bit = 0x1000; break;   // enter -> XI_A
-        case 0x1B: bit = 0x2000; break;   // esc   -> XI_B
-        case 0x58: bit = 0x4000; break;   // X     -> XI_X (the panel's save+apply)
-        default: return;
-    }
+    const uint32_t bit = SettingsMenu::ButtonForKey(vk);
+    if (!bit)
+        return;
     if (down)
         g_panelButtons.fetch_or(bit, std::memory_order_relaxed);
     else
@@ -1858,7 +1993,7 @@ void NativeKbm_MoveKeys(uint32_t wasdMask)
 
 uint32_t NativeKbm_PanelButtons()
 {
-    return NativeKbm_Active() ? g_panelButtons.load(std::memory_order_relaxed) : 0;
+    return g_panelButtons.load(std::memory_order_relaxed);
 }
 
 void NativeKbm_CameraSurplus(float sx, float sy)

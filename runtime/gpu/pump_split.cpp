@@ -231,10 +231,26 @@ void RunInterrupt()
     ++g_stats.interrupts;
 }
 
+// How far D may run past its last `g_tail` publish on DRAW records alone (Case Zero
+// 0db0ebe). The release store after every record bounced `g_tail`'s line between the two
+// cores on every draw (2.6% of the draw thread in Case Zero). Only two readers care, and
+// neither needs a draw published: W's space check (the ring is 8M dwords by default and
+// 512K at the CW_PUMP_SPLIT_MB=2 minimum, so 4,096 of lag is at most 1/128 of it and
+// `wSpaceWaits` stays 0) and the run-ahead table, which asks "has D LANDED this store?".
+// So every STORE is still published the moment it lands, as are interrupts, swaps, shader
+// binds and the end of every Consume (the stream running dry).
+// CW_SPLIT_PUBLISH_EVERY=1 is the control arm: publish after every record, as before.
+constexpr uint64_t kPublishDwords = 4096;
+
 // D: consume records up to `limit`.
 void Consume(uint64_t limit)
 {
+    static const bool publishEvery = [] {
+        const char* e = getenv("CW_SPLIT_PUBLISH_EVERY");
+        return e && *e && strcmp(e, "0") != 0;
+    }();
     uint64_t t = g_tailLocal;
+    uint64_t published = t;   // the last value this call stored to g_tail
     while (t < limit)
     {
         // The stream is a sequence of lines DIRTY IN W's L2, and every header depends
@@ -273,6 +289,8 @@ void Consume(uint64_t limit)
                 t += 1;
                 g_tailLocal = t;
                 g_tail.store(t, std::memory_order_release);
+                published = t;
+                ++g_stats.tailPublishes;
                 RunInterrupt();
                 g_lastKind = 3;
                 break;
@@ -312,6 +330,12 @@ void Consume(uint64_t limit)
                     t += n + 1;
                     RunDraw(r);
                     g_lastKind = 1;
+                    // A draw obliges W to nothing: publish only every kPublishDwords.
+                    if (!publishEvery && t - published < kPublishDwords)
+                    {
+                        g_tailLocal = t;
+                        continue;
+                    }
                     break;
                 }
                 // An unknown header is a corrupt stream; stop rather than guess.
@@ -321,13 +345,20 @@ void Consume(uint64_t limit)
                 for (;;)
                     std::this_thread::sleep_for(std::chrono::seconds(1));
         }
-        // Publish consumption after every non-run record: W's space check and the
-        // run-ahead table read it, and a run is never the last record before a draw.
+        // Publish consumption after every non-run record except a draw within
+        // kPublishDwords of the last publish: W's space check and the run-ahead table read
+        // it, and a run is never the last record before a draw.
         g_tailLocal = t;
         g_tail.store(t, std::memory_order_release);
+        published = t;
+        ++g_stats.tailPublishes;
     }
     g_tailLocal = t;
-    g_tail.store(t, std::memory_order_release);
+    if (published != t)
+    {
+        g_tail.store(t, std::memory_order_release);
+        ++g_stats.tailPublishes;
+    }
 }
 
 void DrawThread()

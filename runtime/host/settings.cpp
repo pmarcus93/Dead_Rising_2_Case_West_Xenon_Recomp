@@ -2,10 +2,13 @@
 // env-wins rule its consumers enforce.
 
 #include "settings.h"
-#include "window.h"
+#include "settings_menu.h"
+#include "ui_strings.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -68,18 +71,20 @@ struct State
                                 // boot by the two HLE sites (A1: one
                                 // ExGetXConfigSetting(3,9)), so the pre-boot
                                 // launcher is its home (part 11, from CZ part 99).
+    CzPadLayout padLayout = CzPadLayout::Auto;
 };
 
-// The frame-cap values the panel offers. A set rather than a range because the vblank
-// period only lands exactly on these (docs/part60-night-plan.md item 5), and a value
-// written by hand into the file that is not one of them is clamped to OFF loudly.
+// The frame cap: 0 (OFF) or 20..500 fps. The menu offers the caps this screen's refresh
+// divides (host/refresh_caps.h), and a saved value is snapped to the nearest of them when the
+// game runs (gpu/vd.cpp), so the file may hold any whole number in the range.
 bool ValidFpsCap(long v)
 {
-    return v == 0 || v == 30 || v == 60 || v == 90 || v == 120 || v == 240 || v == 480;
+    return v == 0 || (v >= 20 && v <= 500);
 }
 
 std::mutex g_mutex;
 State g_state;
+int g_bootLanguage = g_state.language;   // Settings_BootLanguage
 std::string g_path;
 
 // -1 = nothing pending. Written by Settings_SetDisplayMode from whichever guest
@@ -110,20 +115,21 @@ void SaveLocked()
             "vsync=%d\n"
             "shadow_tier=%d\n"     // 0 low, 1 medium, 2 high
             "msaa=%d\n"            // 0 off, 2, 4 — next launch; CW_VK_MSAA wins
-            "fps_cap=%d\n"         // 0 = off, else 30/60/90/120/240/480
+            "fps_cap=%d\n"         // 0 = off, else 20..500, snapped to the screen's refresh/n
             "fov=%d\n"             // field-of-view adjustment in degrees, -10..+30, 0 = OG
             "aspect=%d\n"          // 0 = 16:9, 1 = 21:9 (applies at next launch)
             "rt_shadows=%d\n"     // 0 = OG, 1 = RT LOW (needs a ray-query device)
             "crowd_lod_x10=%d\n"  // ZOMBIE DETAIL in tenths: 5..50 step 5, 20 = 2.0
             "shadow_bias_x100=%d\n" // SHADOW BIAS in hundredths: 25..100 step 25, 100 = OG
             "mouse_sens=%d\n"     // 1..10
-            "language=%d\n",      // Xbox ID: 1=en 2=ja 4=fr 5=es 6=it 7=ko
+            "language=%d\n"       // Xbox ID: 1=en 2=ja 4=fr 5=es 6=it 7=ko
+            "controller_layout=%d\n", // 0 auto, 1 Xbox, 2 PlayStation, 3 Nintendo
             int(g_state.displayMode), g_state.resW, g_state.resH, g_state.renderScale,
             g_state.vsync ? 1 : 0, g_state.shadowTier, g_state.msaa, g_state.fpsCap,
             g_state.fov, g_state.aspect, g_state.rtShadows, g_state.crowdLodX10,
             g_state.shadowBiasX100,
             g_state.mouseSens,
-            g_state.language);
+            g_state.language, int(g_state.padLayout));
     fclose(f);
 }
 
@@ -172,7 +178,7 @@ void Settings_Load(const std::string& path)
         const char* key = line;
         const long v = strtol(eq + 1, nullptr, 10);
         if (!strcmp(key, "display_mode") && v >= 0 && v <= 2)
-            g_state.displayMode = CzDisplayMode(v);
+            g_state.displayMode = CzDisplayMode(v < Settings_DisplayModeCount() ? v : 1);
         else if (!strcmp(key, "res_w") && v > 0)
         {
             g_state.resW = uint32_t(v);
@@ -208,6 +214,8 @@ void Settings_Load(const std::string& path)
         // gets — no branch, so it falls through to the trailing "unknown key".
         else if (!strcmp(key, "mouse_sens") && v >= 1 && v <= 10)
             g_state.mouseSens = int(v);
+        else if (!strcmp(key, "controller_layout") && v >= 0 && v <= 3)
+            g_state.padLayout = CzPadLayout(v);
         else if (!strcmp(key, "language"))
         {
             // Only the six IDs whose banks the disc carries. 3 (de) and 8 (zh)
@@ -226,8 +234,8 @@ void Settings_Load(const std::string& path)
             if (ValidFpsCap(v))
                 g_state.fpsCap = int(v);
             else
-                fprintf(stderr, "[settings] fps_cap=%ld is not one of "
-                                "0/30/60/90/120/240/480 — using OFF\n", v);
+                fprintf(stderr, "[settings] fps_cap=%ld is not 0 or 20..500 — using "
+                                "OFF\n", v);
         }
         else if (!strcmp(key, "crowd_lod_x10"))
         {
@@ -282,6 +290,7 @@ void Settings_Load(const std::string& path)
     if (g_state.renderScale < 1) g_state.renderScale = 1;
     if (g_state.renderScale > 4) g_state.renderScale = 4;
     g_state.aspect = uint64_t(g_state.resW) * 9 > uint64_t(g_state.resH) * 16 ? 1 : 0;
+    g_bootLanguage = g_state.language;
     fprintf(stderr, "[settings] %s: display_mode=%d res=%ux%u vsync=%d "
                     "shadow_tier=%d msaa=%d fps_cap=%d fov=%d\n", path.c_str(),
             int(g_state.displayMode), g_state.resW, g_state.resH,
@@ -418,6 +427,59 @@ void Settings_SetLanguage(int id)
     SaveLocked();
 }
 
+CzPadLayout Settings_PadLayout()
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_state.padLayout;
+}
+
+void Settings_SetPadLayout(CzPadLayout layout)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_state.padLayout = layout;
+    SaveLocked();
+}
+
+const char* Settings_PadLayoutName(CzPadLayout layout)
+{
+    switch (layout)
+    {
+        case CzPadLayout::Xbox:        return "XBOX";
+        case CzPadLayout::PlayStation: return "PLAYSTATION";
+        case CzPadLayout::Nintendo:    return "NINTENDO";
+        default:                       return "AUTO";
+    }
+}
+
+int Settings_BootLanguage()
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_bootLanguage;
+}
+
+CzSettingsDefaults Settings_Defaults()
+{
+    const State d;
+    return { d.displayMode, d.resW, d.resH, d.vsync, d.shadowTier, d.msaa, d.fpsCap, d.fov,
+             d.crowdLodX10, d.shadowBiasX100, d.mouseSens, d.language, d.padLayout };
+}
+
+const uint32_t kStandardRes[][2] = {
+    { 1280, 720 },  { 1280, 800 },  { 1600, 900 },  { 1440, 900 },
+    { 1680, 1050 }, { 1920, 1080 }, { 2560, 1080 }, { 1920, 1200 },
+    { 2560, 1440 }, { 3440, 1440 }, { 2560, 1600 }, { 3840, 1600 },
+    { 3200, 1800 }, { 3840, 2160 },
+};
+const int kStandardResCount = int(sizeof(kStandardRes) / sizeof(kStandardRes[0]));
+
+void Settings_FitInternalRes(uint32_t& w, uint32_t& h, uint32_t screenW, uint32_t screenH)
+{
+    if (!screenW || !screenH || (w <= screenW && h <= screenH))
+        return;
+    w = 1280;
+    h = 720;
+}
+
 // See settings.h for the rule. The caps: 2880 tall / 6880 wide is 4x the title's
 // frame in each direction, the same ceiling the integer path had. The floor on the
 // aspect is 16:10 since part 108 (the Steam Deck's 1280x800; narrow mode in
@@ -447,9 +509,34 @@ void Settings_SetInternalRes(uint32_t w, uint32_t h)
     SaveLocked();
 }
 
+int Settings_DisplayModeCount()
+{
+#if defined(__APPLE__)
+    return 2;
+#else
+    return 3;
+#endif
+}
+
+const char* Settings_DisplayModeName(CzDisplayMode m)
+{
+    switch (m)
+    {
+        case CzDisplayMode::Windowed:   return UiText(UiStr::Window);
+#if defined(__APPLE__)
+        case CzDisplayMode::Borderless: return UiText(UiStr::Fullscreen);
+#else
+        case CzDisplayMode::Borderless: return UiText(UiStr::Borderless);
+#endif
+        case CzDisplayMode::Fullscreen: return UiText(UiStr::Fullscreen);
+    }
+    return UiText(UiStr::Window);
+}
 
 void Settings_SetDisplayMode(CzDisplayMode m)
 {
+    if (int(m) >= Settings_DisplayModeCount())
+        m = CzDisplayMode::Borderless;   // macOS: see Settings_DisplayModeCount
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_state.displayMode = m;
@@ -535,9 +622,6 @@ int Settings_ConsumePendingDisplayMode()
 namespace
 {
 std::atomic<bool> g_overlayVisible{ false };
-std::atomic<int> g_overlaySelection{ 0 };
-// One word so a torn W/H pair cannot exist between the pump and the drawer.
-std::atomic<uint64_t> g_pendingRes{ 0 };
 }
 
 bool Settings_OverlayVisible()
@@ -547,40 +631,11 @@ bool Settings_OverlayVisible()
 
 void Settings_SetOverlayVisible(bool on)
 {
+    // Opening or closing the panel starts it over: on the tabs, with no unapplied
+    // resolution. The row must never come up showing one from a previous visit, and
+    // leaving without applying means "keep what I have" (part 91, the operator's spec).
+    SettingsMenu::ResetPanel();
     g_overlayVisible.store(on, std::memory_order_release);
-    if (on)
-        g_overlaySelection.store(0, std::memory_order_release);
-    // Opening OR closing the panel discards an unapplied resolution — the row must
-    // never come up showing a stale pending from a previous visit, and leaving
-    // without X means "keep what I have" (part 91, the operator's apply-button spec).
-    g_pendingRes.store(0, std::memory_order_release);
-}
-
-void Settings_PendingInternalRes(uint32_t& w, uint32_t& h)
-{
-    const uint64_t v = g_pendingRes.load(std::memory_order_acquire);
-    w = uint32_t(v >> 32);
-    h = uint32_t(v);
-}
-
-void Settings_SetPendingInternalRes(uint32_t w, uint32_t h)
-{
-    g_pendingRes.store(w && h ? (uint64_t(w) << 32) | h : 0,
-                       std::memory_order_release);
-}
-
-int Settings_OverlaySelection()
-{
-    return g_overlaySelection.load(std::memory_order_acquire);
-}
-
-void Settings_SetOverlaySelection(int row)
-{
-    if (row < 0)
-        row = 0;
-    if (row > 9)
-        row = 9;
-    g_overlaySelection.store(row, std::memory_order_release);
 }
 
 int Settings_CrowdLodX10()

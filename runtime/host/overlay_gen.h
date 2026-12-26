@@ -17,22 +17,25 @@
 // pre-baked as raw DXT5 texel blobs (tools/release/kbm_chips/*.dxt, exported by
 // gen_kbm_icons.py --export-chips; no Capcom byte, and PIL stays dev-only).
 //
-// WHAT CASE ZERO'S VERSION HAS THAT THIS ONE DELIBERATELY DOES NOT: the whole
+// THE MAIN MENU: assets/game_patched holds one file, mainmenu.big without the JOIN CO-OP
+// GAME, LEADERBOARDS and ACHIEVEMENTS rows (tools/patch_title_menu.py is the reference). It
+// is a separate layer because it must not depend on the keyboard prompts being on.
+//
+// WHAT CASE ZERO'S VERSION HAS THAT THIS ONE DELIBERATELY DOES NOT: the rest of its
 // game_patched layer (options_pc.txt rewrite, preload4 eviction, layout.bin
 // re-pins, per-language value strings). Case West's Visuals panel is a pure code
-// hook (cpu/pc_options_cw.cpp — "no repacked asset"), this title reads its
-// frontend banks LOOSE, and no game_patched directory has ever existed in this
-// tree. What this one has that Case Zero's does not: the camera-bar glyph
+// hook (cpu/pc_options_cw.cpp — "no repacked asset") and this title reads its
+// frontend banks LOOSE. What this one has that Case Zero's does not: the camera-bar glyph
 // retarget in ingame.big (part 9, 4532e50) and the size-pinned str_en.bcs.
 //
-// The identity gate is free and exact: run the Python tool, run
+// The identity gate is free and exact: run the Python tools, run
 // `cw_runtime --gen-overlays`, diff the trees. It is what makes this a port
 // rather than a reimplementation.
 //
 // CW_NO_OVERLAY_GEN=1 is the off switch (every automatic first-run step has one);
-// CW_NO_PATCHED_ASSETS=1 / CW_NO_NATIVE_KBM=1 already disable the overlay's USE
-// and are honoured here too — a run that asked for the shipped data byte-for-byte
-// should not spend a first-run generating files it will then ignore.
+// CW_NO_PATCHED_ASSETS=1 already disables the USE of both layers and is honoured here
+// too — a run that asked for the shipped data byte-for-byte should not spend a
+// first-run generating files it will then ignore.
 #pragma once
 
 #include <functional>

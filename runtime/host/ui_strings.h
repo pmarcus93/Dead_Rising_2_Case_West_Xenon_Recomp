@@ -18,19 +18,50 @@
 
 enum class UiStr
 {
-    // launcher rows
-    Play,
-    NotInstalledYet,
-    DisplayMode,
+    // rows, one name each in both menus
     Resolution,
+    DisplayMode,
     VSync,
+    FrameCap,
+    FieldOfView,
     Shadows,
+    ShadowBias,
     Msaa,
-    FpsCap,
-    Fov,
+    ZombieDetail,
+    PadLayout,
+    MouseSensitivity,
     Subtitles,
-    SkipIntroLogos,
-    // shared values
+    // what each row does, one line
+    HelpResolution,
+    HelpDisplayMode,
+    HelpVSync,
+    HelpFrameCap,
+    HelpFieldOfView,
+    HelpShadows,
+    HelpShadowBias,
+    HelpMsaa,
+    HelpZombieDetail,
+    HelpPadLayout,
+    HelpMouseSensitivity,
+    HelpSubtitles,
+    // what each tab holds, shown while the player is on the tabs
+    HelpTabDisplay,
+    HelpTabGraphics,
+    HelpTabGame,
+    // the second help line; %s is a value or a variable's name
+    DefaultIs,
+    NowRunning,
+    ScreenIs,
+    AppliesNextLaunch,
+    NoEffectHere,
+    LockedBy,
+    PressToApply,
+    PressAgainToQuit,
+    // short tags beside a value
+    TagNotApplied,
+    TagNextLaunch,
+    TagLocked,
+    // values
     Window,
     Borderless,
     Fullscreen,
@@ -42,38 +73,34 @@ enum class UiStr
     RtLow,
     RtMedium,
     RtHigh,
-    Default,
-    // launcher lines
-    LauncherHint,
-    GameInstalled,
-    DropPackage,
-    ControlsPad,
-    ControlsKeyboard,
+    // tabs, keys and what they do
+    TabDisplay,
+    TabGraphics,
+    TabGame,
+    KeyEnter,
+    KeyEsc,
+    KeyArrows,
+    KeyDpad,
+    DoChange,
+    DoSection,
+    DoApply,
+    DoReset,
+    DoClose,
+    DoQuit,
+    // the panel's title, named for the machine it runs on
+    PcSettings,
+    // the launcher's box; %s is the key that acts
+    Play,
+    InstalledPressKey,
+    InstallTheGame,
+    InstallHow,
+    InstallSize,
     Installing,
     CopyingPackage,
     Unpacking,         // printf: "%u OF %u MB"
-    InstalledPressEnter,
-    InstallFailed,     // prefix
-    NotAPackage,       // prefix; the first bytes follow
-    CouldNotCopy,      // prefix; the OS error follows
-    // the settings panel
-    PcSettings,
-    PanelHintKeyboard,
-    PanelHintPad,
-    Shadow,
-    FrameCap,
-    FieldOfView,
-    MouseSens,
-    ZombieDetail,
-    WorldDetail,
-    ShadowBias,
-    FooterApplyResolution,
-    FooterMsaaNextLaunch,
-    FooterRtOff,
-    FooterNoRayQuery,
-    FooterNoRtCache,
-    FooterShadowLive,
-    FooterShadowInert,
+    NotAPackage,
+    CouldNotCopy,
+    InstallFailed,
     Count
 };
 

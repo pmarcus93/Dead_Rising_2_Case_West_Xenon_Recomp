@@ -1372,3 +1372,1007 @@ first-sight VS not in the dump set were removed so they re-translate with the ep
 | **Address derivation** | Case Zero's classifier `sub_827A2E10` uniquely matches Case West `sub_8273B160` over 80 instructions; the table builder `sub_827ACF00` uniquely matches `sub_827468F0` over 80 instructions. Both are function starts in `ppc/`. The hook's name pointer remains in `r5`. |
 | **Change** | The classifier wrapper temporarily moves the digit before `Shape` for only `chestupper_neck` and `headwear` names followed by `Deformed`, then restores the original guest string. `CW_ZOMBIE_NAME_FIX=0` is the control. |
 | **Gate** | **Deferred to the next build**, per the operator. The archives and the positive-control classifier shape match are established; the guest hide-mask values and in-game appearance still need the DebugJump default/control A/B. |
+
+## §17: Case Zero's ring write pointer fix for arm64 (2026-12-25)
+
+| | |
+|---|---|
+| **Source** | Case Zero Recomp Forward `e9e0766` (#1): on arm64 the pump walks the ring to `CP_RB_WPTR` with an acquire fence, not to the device's mirror of it |
+| **Method** | `git merge-file` with base = CZ@`e9e0766^` renamed, theirs = CZ@`e9e0766` renamed, ours = this tree. 0 conflicts, one file (`runtime/gpu/vd.cpp`). The comments were then adapted to this image |
+| **Kick site, read here** | In `sub_825B6418`: mirror store `0x825B6608`, `sync`, `CP_RB_WPTR` store `0x825B6614`. Each store instruction occurs once in the image. The backport plan's `0x825B64F0` is the loop head before them, not the store |
+| **Why it applies** | The mirror is stored BEFORE the guest's barrier and the register AFTER it. x86 keeps the packets visible first either way; arm64 does not. x86 builds are unchanged |
+| **Control** | `CW_RING_WPTR_MIRROR=1` reads the mirror. It keeps the new acquire fence, which v1.1.2 did not have, so it undoes only the choice of word. The unmodified v1.1.2 binary is the stricter control |
+| **Status** | The defect is present here, and crowd runs of about two minutes no longer show it: 10 failures in 18 uncapped runs with the old read, 0 in 10 with this one. A long idle and a play session are still owed |
+
+**Runs.** M4 Pro, macOS 27.3, AutoChuck (DebugJump, RIGHT x4), `CW_VKDRAW=1`, windowed, no
+save. The new build uses the control's own `ppc/` and XenonRecomp (`14f2e00`), so generated
+code is the same in every row. All runs had the Metal HUD and `CW_RING_TRACE=1`, except the
+control's first, which had neither.
+
+| speed | arm | runs | froze or crashed |
+|---|---|---|---|
+| uncapped (about 120 fps) | v1.1.2 control | 6 | 4 |
+| uncapped, `tools/crowd_bench.py` (section 18) | v1.1.2 control | 9 | 5 |
+| uncapped | new build, `CW_RING_WPTR_MIRROR=1` | 3 | 1 |
+| uncapped | new build, default | 4 | 0 |
+| uncapped, `tools/crowd_bench.py` | new build, default | 6 | 0 |
+| `CW_FPS_CAP=30` | new build, `CW_RING_WPTR_MIRROR=1` | 4 | 0 |
+| `CW_FPS_CAP=30` | new build, default | 4 | 0 |
+
+* With no window v1.1.2 did worse, 5 freezes in 6 runs. The new build has not been run that way,
+  so those runs are not in the counts below. See `docs/baseline-v1.1.2-macos.md`.
+* The ten failures: nine freezes (38 to 117 s after launch) and one guest null read in
+  `sub_82812410` while opening DebugJump. Of the eight freezes that had the ring trace on,
+  seven read `truncated` above 0 and ONE READ 0, so a clean counter does not rule a freeze
+  out. Every full-length traced run read 0. The null read had `truncated=0`,
+  happened once, and is not shown to have this cause.
+* 10 failures in 18 uncapped runs against 0 in 10 is about a 1 in 300 result by chance. Most
+  of the old read's runs are the v1.1.2 binary (9 of 15 failed); on the new build with
+  `CW_RING_WPTR_MIRROR=1` it is 1 of 3, so the same-binary comparison alone does not separate
+  the arms. Two uncapped runs of each new-build arm lasted only 100 s, and the runs mix two
+  routes to the level (a fixed title wait, and `WAITJUMP`).
+* The 30 fps cap says nothing about the fix, because the old behaviour did not fail under it.
+* `FeProbe_Report` faults at exit in some runs of the control and of both arms. It is after the
+  last frame and is not counted.
+
+**Owed:** more same-binary pairs with `CW_RING_WPTR_MIRROR=1`, the long idle at the title, a play session, and the
+PM4 oracles (there are no captures on this Mac). `vd.h` still calls the choice between the two
+words free, which holds only on x86. If a default run ever freezes with `truncated=1`, look
+next at the opposite direction: the read pointer and fence words are published with plain
+stores, with no release barrier on arm64.
+
+## §18: Case Zero's crowd bench, with a Case West route (2026-12-25)
+
+| | |
+|---|---|
+| **Source** | Case Zero Recomp Forward `tools/crowd_bench.py`: `65c7f27`, `bc9860d` (#25), `599d45a`, `5a208ce` (#32), `2e22bd8`; and `tools/title_bench.py` as at `5afe659` (`e36b02c`, #24, and later), for five helpers |
+| **Method** | Both files are new here, so there was nothing to merge: Case Zero's end state, renamed, then adapted. `title_bench.py` is a rename only. It needs `CW_PACING_LOG` and does not run here yet |
+| **Route** | AutoChuck (DebugJump, RIGHT x4), from `tools/cw_autochuck_soak.sh`, with the fixed 21 s title wait replaced by a held F2 and `WAITJUMP`. No save needed. Case Zero's recorded route does not exist here |
+| **Isolation** | One `CW_SAVE_DIR` per run, for saves and settings. The real settings file kept its hash over every run |
+| **Ready and frozen** | v1.1.2 logs no "world loaded" line, so the peak draws on the `[fps]` lines decide (2,000 needed before the first camera move; about 3,700 seen). No `[fps]` line for 12 s, or for 7 s at the end, is a freeze and gets no score |
+
+**What is scored, and why it differs.** Case Zero scores the median of the whole soak. Here the
+camera sweeps and the level's AI wanders, so that median is mostly quiet views. Only frames of
+2,500 draws or more are scored, and they must be at least 10% of the soak. Measured on four
+saved uncapped runs (two of v1.1.2, two of the section 17 build): 27-29% of the soak, median
+3,394-3,463 draws. A title-screen run has 0%.
+
+**On the unmodified v1.1.2 binary** (M4 Pro, windowed, 1600x900 setting, Metal HUD on, FIFO):
+
+| set | scored | froze | crowd draws | GPU ms | packet walk ms | frame ms, mean |
+|---|---|---|---|---|---|---|
+| a | 2 | 1 | 3,532 / 3,529 | 6.81 / 6.72 | 1.28 / 1.27 | 8.33 / 8.35 |
+| b | 1 | 2 | 3,550 | 7.39 | 1.42 | 10.19 |
+| c | 1 | 2 | 3,588 | 7.27 | 1.36 | 9.52 |
+
+* **v1.1.2 is a noisy subject.** Across its four scored runs the crowd is the same within 2%,
+  but GPU time spans 0.67 ms (10%) and the packet walk 0.15 ms. Set b ran beside other work;
+  set c did not, and why it was slower is not known.
+* No set reached three scored runs, because v1.1.2 froze in five of nine.
+* **On the section 17 build the bench repeats.** Two sets, six runs, all scored: GPU 6.70 /
+  6.76 / 6.68 and 6.85 / 6.76 / 6.73 ms, packet walk 1.17-1.23 ms, crowd 3,460-3,599 draws.
+  `compare` puts the sets 0.06 ms of GPU and 0.01 ms of packet walk apart. The runs span
+  0.17 ms of GPU time, so on this build a difference under about 0.2 ms means nothing; against
+  v1.1.2, under about 0.7 ms.
+* These frame times are paced by the display. `compare` says so. A headless run
+  (`CW_NO_WINDOW=1`) has not been tried with this bench.
+* **Refusals shown to work:** a title-screen run is `INVALID`, exit 1; the five freezes are
+  `FAILED`; a stand-in that stops 10 s before the end is `FAILED`.
+
+**Left out:** the iPad mode, the `full` route, `CZ_DEBUG_FLAGS`, `CZ_SETTINGS_FILE`,
+`CZ_STATE_TRACE` and the pacing graph, none of which exist here. `tile-once` is kept but cannot
+score until `CW_PM4_TILE_ONCE` is ported. Windows and Linux have not been run.
+
+## §19: Case Zero's whole functions: the lost last instruction, and memset (2026-12-25)
+
+| | |
+|---|---|
+| **Source** | Case Zero Recomp Forward `d684ced` (XenonRecomp patch 0016), `d3b44cb` (the size fix) and the config part of `7e046e1` (memset), all #3. `patches/` as at `5afe659` |
+| **Method** | The tool: `git merge-file`, 0 conflicts, then its comment adapted. The config: Case West's own addresses, edited from this image's recompiler log |
+| **Defect** | Xenia's coverage record gives the address of a function's LAST instruction. The tool took it as the end, so every entry it wrote lost that instruction. Patch 0016 reports each one as an `ERROR:` line; before it they were silent |
+| **Here** | 97 entries. The dropped word is a `blr` in 52, which changes nothing because the generated function returned there anyway, and a `b` in 45, whose jump was skipped |
+| **Fix** | 96 entries are 4 bytes longer, 1 is removed, memset is added. The other 38 are unchanged |
+| **Control** | No switch is possible: the change is in generated code. Compare with a build of the old `ppc/` |
+
+**The entry that was removed.** `0x8235BEC8` is two instructions inside `sub_82358CA0`, a store
+and a branch back to `0x8235907C`. It never was a function. Its old size hid that: with the
+branch included, `find_dropped_branches.py` reported it as a split function. Every direct
+branch to it is inside `sub_82358CA0`, which has its own correct copy, and no word in the image
+holds its address. **For another port: rerun the dropped-branch check after correcting sizes.
+A cut-off entry hides a bad one.**
+
+**memset.** `.pdata` gives its last byte stores an entry of their own (`0x8282ECD0`), and memset
+(`0x8282EC40`) reached them only by running off its end. The old code returned there, so a fill
+whose tail was 2 or 3 bytes left the last 1 or 2 unwritten. It is now one function of `0xA0`
+bytes, up to the `blr` at `0x8282ECDC`.
+
+**Ten other functions** run on into the next one and now continue there as a tail call. The
+recompiler lists them as `Fall-through:`. In v1.1.2 they returned early.
+
+| check | before | after |
+|---|---|---|
+| `ERROR:` lines | 97 | 0 |
+| `jump outside function` | 0 | 0 |
+| `Fall-through: sub_8282EC40` | 1 | 0 |
+| dropped branches | 0, with the last instructions missing | 0 |
+| unlowered switches | not run | 0 defects |
+
+`tools/coverage_to_function_overrides_test.py` feeds the tool a one-record trace: size `0x14`
+for a last instruction at start + `0x10`. The old tool gives `0x10`.
+
+**patches/** Both sets apply with `git am` to fresh upstream clones, and the trees are identical
+to the local checkouts. 0015 and 0018 come along and do nothing while the options are off.
+
+## §20: Case Zero's fused multiply-add (2026-12-25)
+
+| | |
+|---|---|
+| **Source** | Case Zero Recomp Forward `a7cab03` (#14): XenonRecomp patch 0017 |
+| **Defect** | `vmaddfp` and `vnmsubfp` were a multiply and then an add, so they rounded twice. The console rounds once |
+| **Here** | 4,429 `ppc_vmaddfp` calls (115 from `vmaddcfp128`) in 57 generated files, and 1,263 `ppc_vnmsubfp` calls. v1.1.2 has none |
+| **Control** | None in one binary, as in section 19 |
+
+**The smear evidence is Case Zero's.** There, bone weights that summed to 254/255 moved some
+vertices by about 0.6 m, and motion blur smeared Chuck when the camera was close. A player
+compared a close camera on Chuck here, before and after, and saw no smear in either build. So
+Case West has not been shown to have it, and this import is for correct arithmetic.
+
+The change reaches every use of these instructions, so physics and animation can also differ
+slightly from v1.1.2. On x86 without FMA the helper computes through double; that path has not
+been compiled or run for this port.
+
+## Runs for §19 and §20
+
+M4 Pro, macOS 27.3, one run each, in a window: `CW_FPS_CAP=30`, `CW_VK_MSAA=1`, no sound, Metal
+HUD, `CW_RING_TRACE=1`, a save folder per run. "Before" is the section 17 build, which has
+v1.1.2's generated code.
+
+| run | build | time | result | peak draws |
+|---|---|---|---|---|
+| `--smoke` | after | | exit 0 | |
+| title | after | 50 s | clean | 769 |
+| DebugJump, Case 2-1 | after | 130 s | clean | 1,823 |
+| DebugJump, Case 2-1 | before | 129 s | clean | 1,823 |
+| AutoChuck crowd | after | 145 s | clean | 4,937 |
+
+* Clean means 0 guest faults, 0 `no translated shader`, `truncated=0` and no freeze.
+* A frame captured at the same moment of both Case 2-1 runs shows the same scene.
+* Both Case 2-1 runs opened `809_monitors.bik`. A player then watched the New Game intro
+  (`800a_intro.bik`) on the after build and reported it good, without sound.
+* The after build wrote a save (`DR2E000.DSF`), and after a restart the title read it back with no
+  error. The log shows no world loaded from it.
+* One session faulted in `FeProbe_Report` while closing, after the save. v1.1.2 does that too
+  (section 17).
+* At 30 fps these runs say nothing about speed or about the section 17 freeze.
+
+**Owed:** continuing a game from a save, and any run on Linux or Windows.
+
+## §21: Case Zero's macOS submit path, and the crash fix for parallel recording (2026-12-25)
+
+| | |
+|---|---|
+| **Source** | Case Zero Recomp Forward, all #2: `ab93a33`, `a35f13f`, `5f1de57` (`7e20bc4` measured it again and kept it), `0e5edc3`, `d6125ca`. Then `af6f8ec`, which came later |
+| **Method** | `git merge-file` per commit, renamed. 0 conflicts in the five; the plan expected one in `fence_wait.cpp`. `af6f8ec` conflicted in six places, because later Case Zero work surrounds it, and was fitted by hand |
+| **Guest addresses** | None added or changed. The fence wait keeps this game's own two |
+| **Platforms** | The first five change defaults on macOS only. The crash fix and the slot fix are for every platform |
+| **Status** | Correct in the short capped runs below. **Speed has not been measured here** |
+
+| change | source | control |
+|---|---|---|
+| The fence wait sleeps on the fence word (macOS 14.4 or later), at most 1 ms at a time | `ab93a33` | `CW_FENCE_PARK=0` |
+| MoltenVK turns commands into Metal on its own queue | `a35f13f` | `CW_MVK_SYNC_SUBMIT=1` |
+| Three frames in flight, was two. One more frame of latency | `5f1de57` | `CW_VK_FRAMES_IN_FLIGHT=2` |
+| Recording chunks of 2048 draws, was 512 | `0e5edc3` | `CW_VK_RECORD_CHUNK=512` |
+| No second 1 GB copy of the vertex store | `d6125ca` | `CW_VK_STORE_MIRROR=1` |
+| A recording worker can no longer take a chunk of the previous frame | `af6f8ec` | none, as in Case Zero |
+
+**Not from Case Zero: one vertex slot per frame in flight.** A review of this import found that
+three frames in flight broke the vertex store. A stream that the game rewrites every frame
+alternated between two slots, which is safe only with two frames in flight. With three, frame
+F overwrote the slot that frame F-2 could still be drawing from: a wrong mesh, with no error.
+It now rotates through as many slots as there are frames in flight. A small model of the ring
+gives an overwrite on nearly every rewrite with two slots and three frames, and none with three
+slots. It was never seen on screen here. **Case Zero has the same code at `5afe659` and also
+defaults to three on macOS, so it needs this fix too.**
+
+**Why `af6f8ec` came now** and not with the per-draw caches, as planned: this game has the same two counters, and they
+are reset every frame. Case Zero crashed in 7 of 7 uncapped crowd runs before it and in 0 of 4
+after. That crash has not been identified here.
+
+**One difference from `a35f13f`:** the explicit `MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS` variable is
+tested first, so the log names the side in use when both variables are set.
+
+**For a wrong or flickering picture on a Mac,** try `CW_MVK_SYNC_SUBMIT=1`, then
+`CW_VK_FRAMES_IN_FLIGHT=2`.
+
+**Left out:** `187e943` makes Case Zero's fall guard read the clock less often. The fall guard is part
+of that port's added co-op and was never imported (section 14). There is nothing here to change.
+
+**Chunks of 2048 all but switch parallel recording off here.** With them the crowd level recorded
+0.0 chunks a frame in all 21 samples of the run (the counter rounds, and two chunks were seen):
+the draw thread records nearly everything itself. With 512 it was 0 to 3.2 chunks a frame. No
+pass in this game's crowd is big enough, unlike in Case Zero. Fewer chunks cost the GPU less and
+the draw thread more, and which one wins here is not known. **Measure this value first when
+speed is measured.** It also means the race that `af6f8ec` closes is rarely met at the default.
+
+**Runs.** M4 Pro, macOS 27.3, in a window: `CW_FPS_CAP=30`, `CW_VK_MSAA=1`, no sound, Metal HUD,
+`CW_RING_TRACE=1`, a save folder per run. "Before" is the section 19 and 20 build.
+
+| run | build | time | result | peak draws |
+|---|---|---|---|---|
+| `--smoke` | after | | exit 0 | |
+| title | after | 50 s | clean | 771 |
+| Case 2-1 | after, without the slot fix | 130 s | clean | 1,823 |
+| Case 2-1 | after | about 70 s, stopped by hand | clean until then | 1,821 |
+| crowd | after | 110 s | clean | 4,612 |
+| crowd, `CW_VK_RECORD_CHUNK=512` | after | 75 s | clean | 3,845 |
+| title, all five controls at once | after | 42 s | clean | 767 |
+
+| part | default | control |
+|---|---|---|
+| Fence wait, a frame | 25.9 parks: 24.1 end at the 1 ms limit, 1.7 woken, 0.1 missed | 0 parks, the log says SPINS |
+| The same on the "before" build | about 630 parks that return at once, so it was spinning | |
+| Metal encoding, in a thread sample | all on MoltenVK's queue, none on `cw-draw` | all on `cw-draw` |
+| Frames in flight, in the log | 3 | 2 |
+| Chunk size, in the log | 2048 | 512 |
+| Vertex store mirror, in the log | off | 1024 MB |
+
+* Clean means 0 guest faults, 0 `no translated shader`, `truncated=0` and no freeze.
+* A frame captured at about the same moment shows the same scene before and after, in Case 2-1
+  (without the slot fix) and in the crowd level.
+* **Crowd level played automatically on both builds,** 145 s each, same settings, one run a side,
+  both clean:
+
+  | | before | after |
+  |---|---|---|
+  | Crowd draws, median | 3,440 | 3,460 |
+  | Parks that return at once, a frame | 593 | 0 |
+  | `pump cpu`, median | 4.82 ms a frame | 2.31 ms |
+  | GPU, crowd frames | 11.03 ms | 11.12 ms |
+  | Packet walk, crowd frames | 1.88 ms | 1.99 ms |
+
+  The encoding left that thread for MoltenVK's queue, so this is not half the total CPU. Another
+  build was compiling on the machine at times, and the cap hides any change in frame rate.
+* The slot fix is in use: 3,069 spare slots were taken in the crowd run.
+* No "refused a stale chunk claim" line appeared.
+* At 30 fps these runs say nothing about speed, about the crash that `af6f8ec` fixes, or about
+  the section 17 freeze.
+
+**Owed:** the uncapped speed runs against the "before" build, each control alone, a full Case 2-1
+run, a long idle at the title, a play session, continuing a game from a save, and any run on
+Linux or Windows.
+
+---
+
+## §22: One settings menu for the launcher and the game (2026-12-25)
+
+| | |
+|---|---|
+| **Source** | Case Zero `ced4abe` and the menu fixes after it, read at `5afe659` |
+| **Guest addresses** | None added or changed. The panel still opens from this game's own "Visuals" hook in `cpu/pc_options_cw.cpp` |
+| **Settings file** | Same keys, same ranges, same defaults. Looking at a menu does not write it |
+| **Status** | Built, and checked without a window. **Neither menu has been opened on a screen yet** |
+
+| change | source |
+|---|---|
+| The 5x7 font is its own file, and "(" is a parenthesis again | `f0d4abb` |
+| Only user 0 drives the panel, so a held key is one press | `36af6c3` |
+| The launcher and the first-run window fill a high-DPI window | `1c02da2`, `441e316` |
+| The panel and the F4 menu are centred on screens taller than 16:9 | `e8412cc`, part of `30414c4` |
+| The shared menu | `ced4abe`, `640dcb8`, `30414c4`, `6e3d2b7`, `8f3335e`, `d74aee8`, `6c030ae`, `c0613df`, `062c67a` |
+| The press that closes the panel stays out of the game, and the left stick steers it | `e512ed6`, `5069340`, `9f236e7` |
+
+**The rows.** Both menus have all eleven.
+
+| tab | row | values | launcher before | panel before |
+|---|---|---|---|---|
+| Display | RESOLUTION | sizes that fit the screen | 11 fixed sizes and the screen's own, unfiltered | the display's modes |
+| | DISPLAY MODE | window, borderless, fullscreen | same | same |
+| | VSYNC | off, on | same | same |
+| | FRAME CAP | off, 30, 60, 90, 120, 240, 480 | off, 30, 60, 120 | same |
+| | FIELD OF VIEW | -10 to +30 by 1 | 0 to +20 by 5 | same |
+| Graphics | SHADOWS | low, medium, high | same | same |
+| | SHADOW BIAS | 0.25 to 1.00 by 0.25 | none | same |
+| | MSAA | off, 2x, 4x (next launch) | same | same |
+| | ZOMBIE DETAIL | 0.5 to 5.0 by 0.5 | none | same |
+| Game | MOUSE SENSITIVITY | 1 to 10 | none | same |
+| | SUBTITLES | six languages (next launch in game) | same | none |
+
+**What players will notice besides the look.** PLAY without an installed game stays in the
+launcher and says how to install. Enter plays from any row. A pad's B asks once before it quits
+the launcher. SHADOWS stops at its ends, it used to go round. X still applies a resolution, and
+Enter now does too.
+
+**Where this differs from Case Zero.**
+
+* **A saved size larger than the screen** runs at 1280x720 here, and the row says so. Case Zero
+  runs it at the screen's own size, which is a change to the renderer and not taken.
+  `Settings_FitInternalRes` holds the menu's copy of the rule and says where the other one is.
+  The file keeps the saved size.
+* **Screen sizes are the desktop's own units,** points on a Mac, because this renderer compares
+  the saved size with that number. The Mac's own display modes stay in the list, as before.
+* **FRAME CAP** keeps this port's fixed list. Case Zero's depends on the screen's refresh rate.
+* **DISPLAY MODE** keeps three modes on a Mac. Case Zero has two there.
+* **Held keys.** A key that went down in the panel also stops sending repeats to the game after
+  the panel closes. Case Zero has no such guard.
+* **The install text** gives this game's size, 1.2 GB, and only says to drop the file, because
+  there is no file picker here.
+
+**Left out, and where a later import joins.**
+
+| left out | seam |
+|---|---|
+| MetalFX, brightness, world detail, intro logos, performance panel (F6) | A value in `Row`, a line in each switch of `settings_menu.cpp`, two strings |
+| Controller layout, PlayStation and Nintendo names | `PadButtonName` in `settings_menu.cpp` |
+| Caps from the screen's refresh rate | `kCaps` in `settings_menu.cpp` |
+| Two display modes on a Mac | `Settings_DisplayModeCount` and `Settings_DisplayModeName` |
+| Guided install, folder drop, file picker | `install` in `Host_RunLauncher` keeps this port's package drop |
+| Build label in the launcher's heading, the "could not start" message box, opening on the display under the pointer | `DrawLauncher`, `Host_RunLauncher` |
+
+**Controls.** `CW_NO_PC_OPTIONS=1` opens the shipped screen. `CW_LAUNCHER_PAD_TEST` also takes X,
+Y, LB, RB, `MOVE:x:y`, `CLICK:x:y`, `WHEEL:n` and `DROP:path`. A row whose variable is set shows
+LOCKED and names it.
+
+**Checks run** (Apple Silicon Mac, `RelWithDebInfo`):
+
+* `cw_runtime --smoke`: exit 0.
+* `settings_menu_test`: 0 failed. It lays out 3,264 pictures: every tab and row, both menus, all
+  six languages (Japanese and Korean show English, as before), keys and pad, every tag. It loads
+  an old file with retired and unknown keys, finds every value kept, opens both menus on every
+  row, and finds the file's bytes and date unchanged.
+* The test can fail. Five planted faults were each caught: a line too long in French, a cap of 90
+  read as 60, a menu that saves when it opens, a field of view that wraps, and a launcher window
+  38 lines too short.
+* The pictures of each tab were looked at, for both menus.
+
+* The owner tried the menus on a Mac on 2026-12-25 and reports that they work. Which rows and
+  which devices were tried was not recorded.
+
+**Owed:** dropping a package; a 16:10 screen; Windows and Linux builds. The
+commits of this section were built together, not one by one.
+
+## §23: Case Zero's main menu without the online rows (2026-12-25)
+
+| | |
+|---|---|
+| **Source** | Case Zero Recomp Forward `111c4ab`. `ed26c2c` for the encoder part only. `e8126aa` removed a row that Case Zero had added itself, so there was nothing to take |
+| **Change** | JOIN CO-OP GAME, LEADERBOARDS and ACHIEVEMENTS leave the main menu |
+| **Why** | The first two need the online service, which is not planned here. The third asks for a screen that only an Xbox 360 has |
+| **Files** | `tools/patch_title_menu.py` is the reference, `RewriteTitle` in `runtime/host/overlay_gen.cpp` the port. Generator version 4 |
+| **Control** | `CW_NO_PATCHED_ASSETS=1` shows the shipped menu. It also turns the key prompt files off |
+| **Status** | The files are proven below. **The menu has not been seen in the game yet** |
+
+The rows are this game's own, read from its `title.txt` in `mainmenu.big`:
+
+| row | shipped Y | new Y |
+|---|---|---|
+| StartGame | 0.48611 | 0.48611 |
+| JoinGame | 0.54167 | removed |
+| Pictures | 0.59722 | 0.54167 |
+| Leaderboard | 0.65278 | removed |
+| Achievements | 0.70833 | removed |
+| Options | 0.76389 | 0.59722 |
+| TrialUnlock | 0.81944 | 0.65278 |
+| ExitToArcade | 0.87499 | 0.70833 |
+
+The focus chain is StartGame, Pictures, Options, then TrialUnlock and ExitToArcade as shipped.
+Two hidden debug rows above StartGame are unchanged.
+
+**The game's code does not look the removed rows up.** Widgets are found by a hash of their name
+(`sub_827815D0`, times 33 then XOR).
+
+* `Leaderboard` (`9F455B81`) is not in the image as a string, a hash or an immediate.
+* `Achievements` is hashed once at startup into `82A75000`. Its only two readers, `sub_824F7CB8`
+  (main menu) and `sub_824FEB50` (pause menu), compare it with the action of a pressed row.
+* `JoinGame` is also the name of a screen. Its three uses are the screen table (`824B0BD8`),
+  opening that screen (`sub_824E48B0`) and the action of the pressed row (`sub_824F7CB8`).
+* The title screen looks up StartGame, DebugEnter, DebugJump, TrialUnlock and ExitToArcade
+  (`sub_824C8220`, `sub_824C7E68`) and does not test the first, fourth and fifth for null. All
+  stay. On a full game it hides TrialUnlock and copies that row's Y to ExitToArcade, so the menu
+  closes up by itself and EXIT GAME is drawn at 0.65278.
+
+**What differs from Case Zero:**
+
+* The file goes to a new `assets/game_patched`, which the VFS already served. In `game_kbm` the
+  menu would change back when the key prompts are off. So `CW_NO_NATIVE_KBM=1` no longer skips
+  the generator.
+* The archive is padded to its shipped 17,542 bytes, so `layout.bin` is not touched. That is how
+  this port already treats `fecmn.tex`.
+* The text is 34,403 bytes, over one 32 KB chunk, so the encoder needed the multi-chunk option.
+  The shipped entry has two chunks too, and the game reads this archive as a loose file.
+
+**Checks,** on the real generator source built alone, with the output in a scratch folder:
+
+| check | result |
+|---|---|
+| C++ and Python `mainmenu.big` | identical, SHA-256 `4f70537e...` |
+| Archive read back | 8 entries; the other 7 are byte-identical to the shipped ones |
+| `title.txt` decoded again | 41,717 to 34,403 bytes; only the rows, links and Y values above differ |
+| `game_kbm` from generators 3 and 4 | identical, except the version stamp |
+| Generator 4 over a generator 3 install | asks to regenerate, then equals a fresh install |
+| An archive that is already patched, given as the shipped one | refused by both, nothing written |
+
+**Left alone:** the pause menu's own Friends, LeaderBoards and Achievements rows, which §28 takes out.
+The unused
+`Demo` menu in `title.txt` keeps its JOIN row: only the `enable_e3_demo_experience` setting shows
+it, and no text file in the game's archives sets that.
+
+**In the game** (Mac, 2026-12-25): the log shows the title served the new `mainmenu.big`, with 0 guest
+faults and no freeze. The owner tried the menus and reports that they work. Which rows and which
+devices were tried was not recorded.
+
+**Owed:** Windows and Linux.
+
+## §24: The draw thread does less per frame (2026-12-25)
+
+From Case Zero Recomp Forward #4: `3a2fe71` and `0db0ebe`, each with its part of the review fix
+`86a4f85`. On for every platform, as there.
+
+| part | what changes | control |
+|---|---|---|
+| Frame reset | A helper, `cw-cbreset`, resets a slot's command buffer and recording pools once its fence signals. Each slot has a command pool of its own | `CW_VK_NO_ASYNC_CB_RESET=1`; `CW_VK_SHARED_FRAME_POOL=1` also restores the one pool |
+| Replay progress | The draw thread publishes `g_tail` after a draw only every 4,096 dwords. Stores, interrupts, swaps and shader binds still publish at once | `CW_SPLIT_PUBLISH_EVERY=1` |
+
+* **Merge:** one conflict, the MetalFX block, which is not here. No guest address is involved.
+* **Left out:** `e746052`, a page filter that Case Zero measured as no gain. `5a9fae9`, a later change
+  to the same lines, separates the two threads' cache lines and stays with #33.
+* **Not from Case Zero:** the list in `cpu/thread_budget.cpp` now has a lock. Several threads add to
+  it during boot, and this change adds one more.
+* **The progress control is not store for store the old code:** both sides skip a repeated store of
+  the same value at the end of a batch.
+
+**The ownership rule** was compiled out of `vk_renderer.cpp` and run against a simulated GPU under
+the thread sanitizer: 20,000 frames each with 1, 2 and 3 slots, with and without failed waits. No
+early, missing or double reset, and no data race. Two copies broken on purpose both failed.
+
+**Runs.** M4 Pro, 30 fps cap, MSAA off, no sound, one run each. All clean: 0 guest faults, 0
+`no translated shader`, `truncated=0`, no freeze.
+
+| run | default | both controls |
+|---|---|---|
+| Crowd, 110 s: frames reset ahead by the helper | 3,383 of 3,386 | 0 |
+| `tail pub` a frame, samples at 2,500 draws or more | 3,663 | 6,075 |
+| `wspace` waits | 0 | 0 |
+| Packet walk, crowd frames | 1.77 ms | 1.84 ms |
+| GPU, crowd frames | 11.12 ms | 11.68 ms |
+
+* The three frames not reset ahead are the first use of each slot.
+* Capped, one run a side, with few `tail pub` samples: no speed claim.
+* Title with the validation layer, against the section 21 build: the same three messages on both,
+  the same number of times. The layer has to be found first: Homebrew's needs
+  `VK_LAYER_PATH=/opt/homebrew/share/vulkan/explicit_layer.d`, and without it the log says
+  `NOT INSTALLED`. Its messages go to standard output, not to the log.
+* The crowd level shows the same scene as the section 21 build at the same frame.
+* The first launch of a new build took 39 s to its first frame, the next one about 1 s.
+
+**Owed:** speed runs, a long play session (the helper resets sooner after the fence than before),
+Windows and Linux.
+
+## §25: PlayStation and Nintendo controllers, in the menus and in the prompts (2026-12-25)
+
+| | |
+|---|---|
+| **Source** | Case Zero Recomp Forward at `5afe659`: `16d4c4e`, `54755de`, `aabd962` (layout setting, buttons by position), `037c126` (menu names), `2d41966` (takeover), `b174ca4`, `d3c7d9d`, `369f802` (icons), `4b9734c` (texts), `8894976` (release scripts) |
+| **Method** | Three-way merge with the names changed. In `cpu/native_kbm.cpp` only the logic was taken |
+| **Guest addresses** | None. The art is found by its texels and the texts by id in this game's own banks |
+| **Status** | On a Mac with a real DualSense and Switch Pro Controller: the launcher, and the title with the DualSense. **Not yet played in a level** |
+
+**What a player gets**
+
+* CONTROLLER LAYOUT in the shared menu: AUTO, XBOX, PLAYSTATION, NINTENDO, saved as
+  `controller_layout`. AUTO names the pad it found. An old settings file keeps every value.
+* Buttons are read by **position**. The bottom one confirms and the right one goes back on every
+  pad: Cross and Circle, or B and A on a Nintendo pad. The layout changes names and icons only.
+* 18 of the 26 swapped prompt icons have PlayStation and Nintendo art. The sticks, R3 and the
+  D-pad keep the game's.
+* "Press A to continue" (39600) says X or B. PRESS START (10611) says PRESS + for Nintendo and
+  stays START for PlayStation, because a new text has to fit in the old one's bytes.
+
+**Derived here, not copied**
+
+| what | how |
+|---|---|
+| the 18 icon slots | names, sizes and DXT5 records read from this game's `fecmn.tex`; they match Case Zero's, so the art is the same bytes |
+| the two text ids | a census of the six string banks. Case Zero's 10015 does not exist here, and the dodge roll text names no button |
+| the `+` in PRESS + | present in this game's `arialblk46` and `arialblk18` fonts |
+
+**Added here, not in Case Zero**
+
+* A Sony or Nintendo pad is known by its maker (054C, 057E) when SDL does not know the model.
+* All connected pads are open, and a button press on a waiting one makes it the pad in use.
+* A PlayStation or Nintendo pad is named in the launcher as soon as it is connected, and its
+  prompts carry into the title screen when PLAY was pressed on it.
+
+**With real pads** (Mac, 2026-12-25): a DualSense (054C:0CE6) is read as PLAYSTATION and a Switch Pro
+Controller (057E:2009) as NINTENDO. With the first disconnected in the launcher, the second came into
+use. At the title the log shows the PlayStation art in 27 places and 4 texts, with 0 guest faults.
+
+**The launcher answered late, fixed here.** A DualSense lying still sends about 72 stick movements a
+second, each one twice, and the launcher redrew its window for every event. When the screen took 60
+redraws a second, events waited up to 516 ms. Events that change nothing no longer cause a redraw:
+after the first second the longest wait was 6 ms (M4 Pro, one 12 s run each). Case Zero's launcher
+has the same loop.
+
+**Checks run**
+
+* `settings_menu_test`: 0 failed, 6,912 pictures with nothing cut, six languages, three layouts.
+  Six planted faults each made it fail.
+* Virtual pads against the code of `window.cpp`. SDL2 2.32.10, which releases ship: 20 of 20
+  models right, among them DualShock 4, DualSense, Switch Pro and the Joy-Con pair. sdl2-compat
+  2.32.76, which a Homebrew build uses: 18 of 20; the Hori and PowerA Switch pads read as XBOX.
+* Takeover on unplugging and switching by a press, both ways, on both SDL versions.
+* The swap code on the real art and the six real banks: every art is recognised, no text changes
+  length, and going back to keys restores every byte.
+* The packaging loops copy 36 icons and refuse when one is missing (macOS and Linux run, the
+  PowerShell one only read).
+* macOS build, and `cw_runtime --smoke` exits 0.
+
+**Owed**
+
+* Prompts in a level, the pause menu, the Nintendo prompts in the game, and changing from one pad to
+  the other by a press.
+* Windows and Linux builds.
+* The photo camera shows LB/RB for zoom, or the same buttons of the other layouts, while a pad
+  zooms with its right and bottom buttons. Older than this section, for every pad;
+  `native-kbm-import.md` has the reason.
+* The How to Play picture is a photo of an Xbox 360 pad, two tutorial pictures have a painted RB,
+  and the LS/RS labels stay.
+
+## §26: The register hazard check, and no more interrupt bits in the translated code (2026-12-25)
+
+First step of story 3.1. Every other recompiler option is still off. (Section 25 belongs to another
+branch.)
+
+| | |
+|---|---|
+| **Source** | Case Zero Recomp Forward #3, as of `5afe659`: `0e4190f`, `97b8f0d`, `53cf245` and `7e046e1` for the check, the accepted list and the options-off script |
+| **Change** | `skip_msr = true`: `mfmsr` and `mtmsrd` are no longer translated |
+| **Why it is safe** | The game uses them only to turn interrupts off around a `lwarx`/`stwcx.` pair. The host never read the value, and the pair works through a compare and swap that does not use it |
+| **Control** | `tools/gen_ppc_options_off.sh`, then a build with `-DCW_PPC_DIR=` pointing at its output |
+| **Runtime code** | None changed |
+
+**What differs from Case Zero:**
+
+* **Two rules in the check.** A small direct callee that never writes a register preserves it, and a
+  call ends the life of the `mfmsr` value in `r0` and `r3` to `r12` unless the callee reads it. Case Zero
+  needed neither. The evidence is in [register-hazards.md](register-hazards.md).
+* **It refuses a tree made with a checked option on.** Such a tree has no `mfmsr` left to check, and the
+  original reported it clean.
+* **The options-off script refuses unsafe places:** another checkout, this one's own `ppc/` or `assets/`,
+  a tracked folder, or a folder with links in it.
+* **The accepted list is our own,** made from this image: 7 functions. Their tripwires are not written.
+  `skip_msr` does not use the list, so the check asks for them only when `cr`, `ctr`, `xer` or `reserved`
+  is checked. That check fails on purpose until they exist.
+
+**The generated code, compared with the `ppc/` in use:**
+
+| | |
+|---|---|
+| Files | 233 on both sides, 186 identical, 47 changed |
+| Lines removed | 850: 268 `ctx.rN = ctx.msr` and 582 `ctx.msr = ...`, each under its own `mfmsr` or `mtmsrd` comment |
+| Lines added | 1, `#define PPC_CONFIG_SKIP_MSR` in `ppc_config.h` |
+| Anything else | None. The old files with those 850 lines taken out equal the new files |
+
+**Checks:**
+
+| check | result |
+|---|---|
+| Recompiler output | 0 `ERROR`, 0 `jump outside function` |
+| Hazard check for `msr` | clean, 0 of 268 sites. Before the rules: 2 |
+| Its self-test | 48 of 48. Seven faults planted in the rules each fail it |
+| `find_dropped_branches.py` | none |
+| `find_unlowered_switches.py` | 0 defects, 2 harmless thunks |
+| `fix_switch_function_bounds.py` | nothing new |
+| Atomic add `sub_8285B4C8`, 8 threads, 2,400,000 calls | no add lost, every result returned once, with the option off and on. A copy with a plain store loses most of them |
+| 64-bit exchange `sub_825B5B38`, 200,000 random inputs | same results off and on |
+| macOS build, then `cw_runtime --smoke` | builds, exit 0. Machine code of the translated part: 36,570,007 bytes, was 36,587,019 |
+
+**Runs.** M4 Pro, 30 fps cap, MSAA off, no sound: title 79 s, crowd level 104 s, Case 2-1 134 s with one
+Bink movie. 0 guest faults, 0 `no translated shader`, `truncated=0`, no freeze, and the pictures look
+right.
+
+**Owed:** a save and load; a longer session; Windows and Linux builds. Speed is not measured, and no
+gain is claimed.
+
+## §27: Held items show their own texture (Case Zero #12: `395458c`, `a214cc2`), 2026-12-25
+
+A held item can show another object's picture. Case Zero found two ways for that to happen, both in
+code this game shares.
+
+| part | what changes | control |
+|---|---|---|
+| Slot reuse | With the texture heap full, a new texture that fails to build gives its recycled slot to a free list. It used to move the counter back, which handed out a slot a live texture still owned | none |
+| Captured scenes | A block-compressed fetch at a captured scene's address is served from guest memory. A resolve cannot write a compressed format, so it is never the scene | `CW_VK_SNAPSHOT_ANY_FORMAT=1` |
+
+* **Merge:** no conflicts. No guest address is involved.
+* **Not covered:** an uncompressed texture at such an address. By format alone it looks like a real
+  read of the scene.
+* Case Zero never confirmed in play that these cause the wrong textures its players reported.
+
+**Forced failures.** A temporary build, not committed, failed every eighth image built in a recycled
+slot and counted live owners each time a slot was handed out. Crowd level, 80 s,
+`CW_VK_MAX_TEXTURES=256`:
+
+| | this code | old slot code |
+|---|---|---|
+| Forced failures | 94 | 81 |
+| Reused from the free list | 94 | 0 |
+| Slot handed out while still owned | 0 | 264 |
+
+Judge a run at 256 slots by its counters only. Most textures find no slot, so the picture is broken
+on both sides. At the default 65,536 slots this path is not reached in these runs.
+
+The same build treated one captured scene's address as compressed, on the title: refused 159 times by
+default, 0 with the control.
+
+**Final build, default settings.** M4 Pro, 30 fps cap, MSAA off, no sound: two crowd runs, 115 s and
+105 s, with 0 guest faults, 0 `no translated shader`, `truncated=0` and no freeze. Neither fix engaged:
+0 compressed fetches at a captured scene and no full heap. The picture looks right.
+
+**Owed:** a play session that picks up, throws and swaps items at the default heap size; Windows and
+Linux.
+
+## §28: The pause menu without its online rows (2026-12-25)
+
+Not an import. It finishes §23, which cleared the main menu only.
+
+| | |
+|---|---|
+| **Change** | FRIENDS, LEADERBOARDS and ACHIEVEMENTS leave the pause menu. QUIT follows OPTIONS |
+| **Why** | As in §23. FRIENDS only invites players to a co-op game |
+| **Files** | `tools/patch_pause_menu.py` is the reference, `RewritePause` in `runtime/host/overlay_gen.cpp` the port. Generator version 5 |
+| **Control** | `CW_NO_PATCHED_ASSETS=1` shows the shipped menu. It also turns the key prompt files off |
+
+The menu is `igpause_master.txt` in `ingame.big`. The rows stand together, so QUIT moves from Y 0.87472
+to 0.65603 and BOOT from 0.94761 to 0.72893, both values of removed rows. BOOT removes the other
+player of a co-op game. It stays: the title hides it while there is none.
+
+**The game's code and the removed rows:**
+
+* `LeaderBoards` and `Achievements` are never looked up on this screen.
+* `Friends` is looked up by `sub_824C0128`, which keeps the row at `+0x44`. Of the pause menu's own
+  methods only `sub_824EC2F0` reads it. It hides the row and gives its Y to QUIT, with no null check,
+  when the byte at `82A744EE` is set.
+* That byte is the `enable_prolog_experience` setting, Case Zero's mode. The shipped pause menu
+  shows FRIENDS, so it is off here. **Never turn it on together with this file:** the game would
+  read through a null pointer.
+
+**Two layers carry `ingame.big`,** this one and the key prompts (`game_kbm`, the camera bar), and only
+one is served. Both now leave the rows out.
+
+**The size.** `layout.bin` pins the archive at 110,788 bytes.
+
+* The keyboard version was 111,056 bytes, 268 over its pin. That was an open finding, and it is closed:
+  both versions are now padded to exactly 110,788.
+* Without the rows the archive was still 111,788 bytes, because our LZX encoder packs large text worse
+  than the original one. It gained an opt-in mode that picks matches by their real cost
+  (`tight_parse`). The entry is 11,610 bytes with it and 13,358 without; the shipped one is 12,358.
+* The stream format is the same. Only this entry uses the mode, so every other generated file keeps
+  its bytes.
+
+**Checks on the files:**
+
+| check | result |
+|---|---|
+| C++ and Python, both `ingame.big` and `mainmenu.big` | identical |
+| Archives read back | 48 entries; only `igpause_master.txt` differs, and `cameraview.txt` in the keyboard one |
+| `igpause_master.txt` decoded again | only the rows, links and Y values above differ |
+| Generated files against version 4 | only `ingame.big` and the version stamp differ |
+| Version 5 over a version 4 install | equals a fresh install |
+
+**In the game.** M4 Pro, crowd level, 30 fps cap, MSAA off, no sound, 205 s, over a version 4 install:
+0 guest faults, 0 missing shaders, no freeze. The menu shows ten rows, from RESUME GAME to EXIT GAME. DOWN
+from EXIT GAME goes to RESUME GAME and UP goes back. HELP & OPTIONS opens and closes, and the game
+resumes. The game served the keyboard version. The pad-only version holds the same menu bytes and was
+not run by itself.
+
+**Owed:** Windows and Linux.
+
+## §29: The storage device prompts are hidden (Case Zero #48: `9ed4b20`), 2026-12-25
+
+| | |
+|---|---|
+| **Change** | "Select storage device" is gone from the file selection screen and from Help & Options, opened from the title or the pause menu. Its button does nothing there |
+| **Why** | The console could save to a hard disk or a memory unit. There is one place for saves here |
+| **Files** | `runtime/cpu/storage_device_button.cpp` |
+| **Control** | `CW_STORAGE_DEVICE_BUTTON=1` brings the prompts and the button back |
+
+The addresses are this game's own:
+
+| | Case Zero | here | how it was matched |
+|---|---|---|---|
+| File selection, setup | `824D8ED0` | `824C8588` | same instructions, only match; looks up `w_button_device` |
+| File selection, buttons | `825027F0` | `824F8720` | same slot (12) of the same class table |
+| Options, setup | `824D6600` | `824C5C08` | same slot (18); looks up `button_select_storage_device` |
+| Options, buttons | `825002C0` | `824E24A8` | same instructions, only match; same slot (23) |
+| Pause menu, setup | `824CEA18` | `824C0128` | looks up `button_changestorage` |
+| Pause menu, its prompt | `+448` | `+456` | where that lookup is stored |
+
+**What differs from Case Zero:**
+
+* The file hooks the Options setup itself. Case Zero does it from its PC options file, which already
+  hooked that function; nothing here did.
+* Case Zero clears the caller's return address before it calls game code. That matters only with the
+  recompiler's `skip_lr`, which is off here. **Add it back if `skip_lr` is turned on.**
+* `sub_824F8720` is written differently: Y can open a warning first. It still leads only to the same
+  choice of device.
+
+**Checked on an M4 Pro, macOS, 30 fps cap, MSAA off:** three runs of 89 to 175 s, each with 0 guest
+faults and 0 missing shaders.
+
+| Screen | Default | `CW_STORAGE_DEVICE_BUTTON=1` |
+|---|---|---|
+| Options from the title | no prompt; Y does nothing | "Select storage device" is shown |
+| File selection | no prompt; Y does nothing | "Device selector" is shown |
+| Options from the pause menu | no prompt, "Select" stays; Y does nothing; going back and resuming work | not run |
+
+Y shows nothing in the control runs either, because the runtime has no device picker to open. So the
+pictures prove that the prompts are hidden, not that the button is blocked.
+
+**Owed:** Windows and Linux.
+
+## §30: Frame times can be seen and logged (Case Zero #16, #24, part of #50), 2026-12-26
+
+| | |
+|---|---|
+| **From** | `a0af8e6` (the graph), `6c48209` and `d20541b` (the log), `c403d9a` (the frame trace's new columns), `9a066ed` (thread CPU time on a Mac), one helper of `48bd173` |
+| **Change** | F6 shows a graph of the time between frames. `CW_PACING_LOG=<file>` writes the same samples: a P line per present, a D line per completed present wait, an X line when a wait times out |
+| **Files** | `runtime/host/pacing_graph.*`, `vk_renderer.cpp`, `window.cpp`, `vd.*`, `file_imports.cpp`, `guest_thread.cpp`, `tools/title_bench.py` |
+| **Controls** | `CW_VK_NO_PRESENT_WAIT=1` leaves the present wait out, and the samples are then present calls. `CW_PACING_GRAPH=1` starts with the graph shown |
+
+**On macOS these are not display times.** Case Zero measured that MoltenVK completes the present wait
+when the GPU has finished, not when the frame is shown. Judge pacing there with `CW_VK_PACE_TRACE` (§31).
+
+**What differs from Case Zero:**
+
+* There is no name for the engine's state here, so every P line ends in `?`. `title_bench.py` finds the
+  title screen by its draws instead: about 135 a frame while it loads, 730 or more on the title.
+* There is no `CW_SETTINGS_FILE`. `title_bench.py --settings` copies the file into a save folder of the
+  run's own.
+* The graph uses the font the menus already share.
+
+`CW_VK_FRAME_TRACE` rows gain six columns: `nowNs`, `mainCpuUs`, `guestDrawCpuUs`, `fileReads`,
+`fileKB` and `fileUs`. They split a long frame into busy, reading or waiting.
+
+**Checked on an M4 Pro, macOS, 1280x720, 30 fps cap, MSAA off:** build and smoke; title 49 s and crowd
+115 s (peak 3,956 draws) with the graph and the log on, 0 guest faults, 0 missing shaders,
+`truncated=0`. `title_bench.py` scores the title's log. The graph was drawn from sample data and looked
+at; the F6 key itself was not pressed.
+
+**Owed:** F6 in play, Windows and Linux.
+
+## §31: Each frame is timed to a screen refresh (Case Zero #2, #10, #22, #50), 2026-12-26
+
+| | |
+|---|---|
+| **From** | `48bd173`, `1aace5d`, `a29fbda`, `8240490`, `be065d6`, `8f565e5`, `05384de`, `249f387`, `b2f44c1`, `f4c637e`, taken as one end state |
+| **Change** | With VSync on and a cap below the refresh rate, each present names the refresh it is for, so frames stay up equally long |
+| **Why one end state** | Before `f4c637e` (#50) a finished frame waited for a share of the frame period, which Case Zero measured as 44 ms at 30 fps against 21 ms after |
+| **Files** | `runtime/gpu/present_pacing.*`, `vk_renderer.cpp`, `tools/present_pacing_test.cpp` |
+| **Controls** | `CW_VK_PRESENT_PACING=0` (off), `CW_VK_PACE_LOW_LATENCY=0` (the longer wait), `CW_VK_PACE_FRACTIONAL=0` (whole ratios only) |
+| **Instruments** | `CW_VK_PACE_STATS=1`, `CW_VK_PACE_TRACE=<file>`, `CW_VK_SWAP_IMAGES=N` |
+
+It uses `VK_EXT_present_timing` where the driver has it, else `VK_GOOGLE_display_timing` (macOS). With
+neither, or when the reported times are not on the clock they should be, it stands down and the `[pace]`
+lines say why. The method is in Case Zero's `docs/present-pacing.md`. No guest address is involved.
+
+**What differs from Case Zero:** the MetalFX parts are left out, because MetalFX is not here.
+`present_pacing.cpp` is the same as there.
+
+**How to measure it:**
+
+* Fullscreen. In a window MoltenVK can report the time its own callback ran in place of the display time.
+* With the game in front. As soon as another app is, most times are stand-ins again.
+* With the cap from the settings file. `CW_FPS_CAP=30` gives 31.25 fps, which does not divide 120 Hz.
+
+**Measured on an M4 Pro, macOS, borderless, 120 Hz, VSync on, title screen, 1280x720, MSAA off.** One run
+an arm. Only stretches with real display times are scored. "Wait" is from the present call to the display.
+
+| Cap | Arm | frames scored | held evenly | median wait |
+|---|---|---|---|---|
+| 30 | pacing off | 950 | 99.8% | 14.1 ms |
+| 30 | `CW_VK_PACE_LOW_LATENCY=0` | 800 | 99.6% | 33.6 ms |
+| 30 | **default** | 1,000 | 99.7% | 15.7 ms |
+| 40 | pacing off | 1,100 | 4.5% (mostly 2 and 4 refreshes) | 15.8 ms |
+| 40 | **default** | 1,100 | 99.8% | 15.0 ms |
+| 60 | pacing off | 400 | 0.8% (mostly 1.5 and 2.5 refreshes in turn) | 16.1 ms |
+| 60 | **default** | 550 | 100% | 18.6 ms |
+
+So at 30 fps pacing changed nothing that can be seen here and costs 1.6 ms. At 40 and 60 fps it
+made uneven frames even. An earlier 30 fps run of the long-wait arm read 26.1 ms, so that figure moves between runs.
+
+`present_pacing_test` passes, and a copy of the scheduler broken on purpose fails it. Crowd level, 115 s in
+a window (peak 4,254 draws): 0 guest faults, 0 missing shaders, `truncated=0`.
+
+**VSync off and on from the menu during a run:** no faults, and the setting was saved. On macOS the present
+mode is FIFO either way, so this does not test a tearing mode.
+
+**Found on the way, not from this change:** in Fullscreen, and after switching to Borderless from the menu
+during a run, the swapchain was rebuilt many times (110 and 16). It did not happen in the nine runs that
+started in Borderless. **Corrected:** this entry first said that it went on for the whole run and that points
+against pixels was the likely cause. The logs show a burst that ended by itself, and §36 has the cause.
+
+**Owed:** play with a pad, Windows, Linux, other refresh rates.
+
+## §32: The menu offers only caps the screen can show (Case Zero #23, #10), 2026-12-26
+
+| | |
+|---|---|
+| **From** | `fcbc495` (the caps), `b91025c` (the live change) |
+| **Change** | FRAME CAP offers OFF and the refresh rate divided by a whole number, down to 20 fps. On 120 Hz: 20, 24, 30, 40, 60, 120. A cap changed in play also updates the refresh rate the game keeps |
+| **Why** | A cap that does not divide the refresh rate cannot hold every frame equally long |
+| **Files** | `runtime/host/refresh_caps.*`, `display_refresh.*`, `settings_menu.cpp`, `settings.cpp`, `window.cpp`, `runtime/gpu/vd.cpp`, `runtime/cpu/refresh_rate_sync.*`, `tools/refresh_caps_test.cpp` |
+| **Control** | `CW_NO_REFRESH_SYNC=1` leaves the game's rate as it was at launch |
+
+A saved cap that does not fit runs at the nearest one that does, and the log says so. The file is not
+rewritten, so the old cap comes back on the old screen. A tie goes to the lower cap: 90 on 120 Hz is 60.
+`CW_FPS_CAP` and `CW_VBLANK_MS` are never moved.
+
+The addresses are this game's own:
+
+| | Case Zero | here | how it was matched |
+|---|---|---|---|
+| Display setup | `8284CA80` | `825BFEE8` | calls `VdQueryVideoMode`, adds 0.5 and stores the rate at device `+21764` |
+| Swap scheduler | `82841878` | `825BE690` | reads `+21764`, works out how much of the refresh has passed and may add a tick. Not hooked |
+
+**What differs from Case Zero:** its `pc_options.cpp` part is in `settings_menu.cpp` here, as in its own
+later menu, and `settings_menu_test.cpp` checks the caps on 120 Hz.
+
+**Checked on an M4 Pro, macOS, 120 Hz, in a window, VSync on:**
+
+* `refresh_caps_test`, `settings_menu_test` and `present_pacing_test` pass.
+* Title screen, cap changed in Options > Visuals from 30 to 24 and back: the game ran at 24.0 and then 30.0
+  fps, and the log shows `[refresh] guest refresh rate 60 -> 48 Hz` and `48 -> 60 Hz`. With
+  `CW_NO_REFRESH_SYNC=1` it says the rate was left as it was. No difference in speed was looked for there.
+* Cap changed in the menu 30, 40, 60 and back: 40.0 and 60.0 fps, and the refresh rate followed each time.
+* A settings file with `fps_cap=90` ran at 60 and still said 90 afterwards.
+* Crowd level, 114 s at 30 fps (peak 4,246 draws): 0 guest faults, 0 missing shaders, `truncated=0`.
+
+**Owed:** a real screen at another refresh rate, moving the window between screens, Windows, Linux.
+
+## §33: Repeated draws and new textures cost less (Case Zero #17, #19), 2026-12-26
+
+| | |
+|---|---|
+| **From** | `26883dc` (caches), `65bcf48` (decode on workers), `b125fd4` (images, staging, transfer queue), `a9d22d0` (log line) |
+| **Change** | The per-draw tables are smaller to read, and the first decode of a texture leaves the draw thread |
+| **Why** | Both are draw thread time. Case Zero read 6.92 to 6.45 ms on one pair of runs and called it preliminary |
+| **Files** | `runtime/gpu/vk_renderer.cpp` |
+| **Guest addresses** | None |
+
+| Control | What it brings back | In the log |
+|---|---|---|
+| `CW_VK_TEXMEMO_1WAY=1` | One texture memo entry per slot | `[texmemo] two memo entries` or `one memo entry` |
+| `CW_VK_TEXMEMO_OLD_LOOKUP=1` | Two table lookups on a memo miss | `[texmemo] one lookup` or `two lookups` |
+| `CW_VK_NO_TEX_WORKERS=1` | Decode, image and staging copy on the draw thread | `[texasync] ON` or `OFF`, and the counter `texture: async decode queued` |
+| `CW_VK_COPY_QUEUE=1` | Not a control: turns the transfer queue on | `[texcopy] ... ON` or `OFF` |
+
+The new table layouts, the pipeline table and the capture filled in place have no switch, as in Case Zero.
+The comparison for those is a build from before this section.
+
+**What differs from Case Zero:**
+
+* **The transfer queue is off by default.** Case Zero turns it on where the device has one. A texture
+  refreshed in place is copied into an image that an earlier frame may still be reading, and nothing orders
+  two queues there. MoltenVK has no such queue, so it has run in neither port. Case Zero has the same gap.
+* The golden texture store and its gravel texture are not here, so those parts of the moved code are left out.
+* `CreateImage` writes a log line, not a counter, when a memory block cannot be allocated, because a worker
+  can be the caller and only the draw thread may write counters.
+* `CW_VK_TEXMEMO_1WAY` and `CW_VK_TEXMEMO_OLD_LOOKUP` log both sides.
+
+`af6f8ec`, the stale chunk fix that Case Zero made later, is already here (see the log entry of the
+macOS submit changes).
+
+**Checked:** each commit builds and passes `--smoke`; `present_pacing_test`, `refresh_caps_test` and
+`settings_menu_test` pass. Two throwaway tests on code taken from the file: the pipeline table and
+`FlatCache` against `std::unordered_map` (2.2 million random operations, address and undefined behaviour
+sanitizers) match, and the worker queue ran 43,979 decode and copy jobs under the thread sanitizer with no
+race and no wrong byte.
+
+**In the game** (M4 Pro, 30 fps, MSAA off, all with 0 guest faults, 0 missing shaders and `truncated=0`):
+
+| Run | Result |
+|---|---|
+| Title, default | 125 textures decoded on workers, memo served 82.9% |
+| Title, build before this section | memo served 80.0% |
+| Crowd 115 s, default | 1,342 textures on workers, memo served 74.8% |
+| Crowd 115 s, all three controls | none on workers, memo served 71.5% |
+| Crowd 115 s, `CW_VK_TEXMEMO_VERIFY=1` | 0 disagreements |
+| Title, `CW_VK_TEXMEMO_VERIFY_POISON=1` | all 1.18 million checks disagree, so the check can fail |
+
+Two pictures a side in play show the same scene with the same textures. Neither has a crowd in view.
+
+Title with the validation layer, against the build before this section: the same three messages on both, the same
+number of times. Together with §34 to §36, crowd level in fullscreen for 115 s (peak 4,228 draws) is clean too.
+
+**Speed: no difference found.** Six uncapped crowd runs without a window (`CW_NO_WINDOW=1`), MSAA off, 1600x900, in the
+order old, new, new, old, old, new with 60 s between them. "Old" is the build before this section. Frames of 2,500
+draws or more, in ms:
+
+| | old | new |
+|---|---|---|
+| Mean frame, each run | 8.67, 8.57, 8.62 | 8.49, 8.81, 8.59 |
+| Mean frame, all | 8.62 (116.0 fps) | 8.63 (115.9 fps) |
+| Packet walk, all | 2.69 | 2.73 |
+| GPU, all | 6.43 | 6.65 |
+
+macOS Low Power Mode was on for all six, and two of the old runs started with a load average above the bench's limit
+(9.03 and 3.71), so its own rule does not admit those. No run froze. The new code is kept for what it takes off the draw
+thread, not for a gain seen here.
+
+**Owed:** speed outside Low Power Mode, pictures of a crowd, `CW_VK_COPY_QUEUE=1`, Windows and Linux.
+
+## §34: The Mac window uses the screen's real pixels (Case Zero #2), 2026-12-26
+
+| | |
+|---|---|
+| **From** | `becaab2` (the window), `ac6c8d4` (sizes compared in pixels), `1ee9c29` (the size at launch); the size lists as they are on its master (`f695a7e`, `ced4abe`) |
+| **Change** | The game window is created with `SDL_WINDOW_ALLOW_HIGHDPI` on macOS, and window sizes in points are converted to pixels wherever they meet a resolution |
+| **Why** | The drawable was the window's size in points. On a 2x screen the picture was shown at half the screen's pixels and stretched |
+| **Files** | `runtime/host/window.cpp` |
+| **Control** | `CW_NO_HIGHDPI=1` |
+
+One change, because the window alone would open a saved 1280x720 at 2560x1440 pixels. It also ends a wrong
+limit: the screen was read as 1147x745 (points) where it has 2294x1490 pixels, so every saved size above
+1280x720 ran at 1280x720 and the RESOLUTION row had no sizes to offer.
+
+**What differs from Case Zero:** a saved size larger than the screen still runs at 1280x720. Its fit to the
+screen (`39dfd09`, `b147f6e`) is not taken here.
+
+**Checked:** build, `--smoke`, `settings_menu_test`, `refresh_caps_test`, `present_pacing_test`.
+
+**In the game** (M4 Pro, 30 fps, MSAA off, one run an arm): a 1280x720 window has a 1280x720 swapchain, and 1058x596
+with `CW_NO_HIGHDPI=1`. Fullscreen has 2294x1438 against 1147x719. Crowd level, 115 s each in fullscreen: 0
+guest faults and 0 missing shaders on both sides, and mean heavy frame 34.68 and 34.70 ms.
+
+**Owed:** sharpness by eye, the RESOLUTION list, the mouse in the settings panel, a 1x screen, moving between
+screens.
+
+## §35: The Mac offers WINDOW and FULLSCREEN (Case Zero #2), 2026-12-26
+
+| | |
+|---|---|
+| **From** | `34cc4fd` |
+| **Change** | On macOS DISPLAY MODE has two values. FULLSCREEN is SDL's desktop fullscreen, stored as Borderless (1). A saved 2 loads as 1. Windows and Linux keep three |
+| **Why** | macOS has no exclusive fullscreen. With `SDL_WINDOW_FULLSCREEN` the wanted size was the panel's 2294x1490 and the layer stayed 1147x612, so the swapchain was rebuilt on every frame until the first window event corrected it (110 times in one start) |
+| **Files** | `runtime/host/settings.cpp`, `settings.h`, `tools/settings_menu_test.cpp` |
+| **Control** | None, as in Case Zero |
+
+**What differs from Case Zero:** the menu already asked `Settings_DisplayModeCount` and
+`Settings_DisplayModeName`, so no menu code changes.
+
+**Checked:** `settings_menu_test` loads a saved 2 as 1 on macOS and reads the two names.
+
+**In the game:** a start with `display_mode=2` loads as 1, opens at 2294x1438 and has 0 rebuilds, against 110
+before. The very first start of the new build drew nothing in 50 s; the same run later was fine. A first start
+on this Mac is known to be slow.
+
+## §36: The swapchain waits for a moving window (Case Zero #2), 2026-12-26
+
+| | |
+|---|---|
+| **From** | `3f9eb09` |
+| **Change** | On macOS a rebuild for a new size waits until the wanted size has held for 150 ms, and retries go at most every 100 ms. The old swapchain keeps presenting. The first one is never held |
+| **Why** | See below |
+| **Files** | `runtime/gpu/vk_renderer.cpp` |
+| **Control** | None, as in Case Zero. The counter `swap: rebuild held until the window settles (macOS)` shows that it engages |
+
+**The cause.** Two threads disagree about the size. The wanted size is published by the window thread when it
+handles a window event. The real size is read from the surface by the draw thread. `SDL_SetWindowFullscreen`
+does not return until macOS has finished its animation, so the window thread publishes nothing while the
+layer already has its new size. Each frame then saw "wanted 1058x596, swapchain 1147x719", rebuilt, got
+1147x719 again and asked for another try. The log shows it: 16 rebuilds, then `display mode -> borderless
+fullscreen` and `window drawable 1147x719`, and none after that.
+
+So the rebuilds were a burst during the switch and not a loop that went on, and points against pixels was
+the cause only in the old Fullscreen mode (§35).
+
+**Limit:** while the window thread is held up, retries still happen ten times a second. Case Zero measured 7
+swapchains for one switch, down from about 55.
+
+**Checked:** build, `--smoke`.
+
+**In the game:** WINDOW to FULLSCREEN and back from the menu took 5 rebuilds each way, against 16 for one switch
+before. The last size was right both times, and the game stayed at 30 fps with no faults.
+
+**Owed:** dragging the window's edge.

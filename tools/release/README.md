@@ -172,6 +172,7 @@ you care about first.
   `THIRD_PARTY.md` lists everything with provenance.
 * `kbm_chips/` — the keyboard prompt icons (this project's own art), composed into
   the game's menus at first run.
+* `pad_chips/` — the PlayStation and Nintendo button icons (this project's own art).
 * `tools/extract_stfs.py` — a reference unpacker; the runtime normally unpacks your
   package itself, this is for doing it by hand (`python3 tools/extract_stfs.py -h`).
 * `cw_defaults.env` — default settings applied when not set in your environment.

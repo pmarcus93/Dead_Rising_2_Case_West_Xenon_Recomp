@@ -4,6 +4,9 @@
 #include "pm4.h"
 #include "pump_split.h"   // part 117: the draw context under the two-core pump
 #include "pump_stats.h"
+#include "present_pacing.h"
+#include "vd.h"
+#include "../host/pacing_graph.h"
 #include "shader_translator.h"
 #include "drawid_ps_spv.h"
 #include "null_ps_spv.h"   // CW_VK_NULL_PS (part 106's measurement arm)
@@ -15,6 +18,7 @@
 #include "../host/settings.h"
 #include "../host/window.h"
 #include "../cpu/guest_thread.h"
+#include "../kernel/vfs.h"
 #include "../cpu/thread_budget.h"
 
 #include <vulkan/vulkan.h>
@@ -2207,6 +2211,9 @@ void ParRec_WorkerDrain(uint32_t workerIdx);
 // ...and the same two hooks for the part-111 shared-block pre-zero (item B1).
 bool Prezero_Pending();
 void Prezero_WorkerDrain();
+// ...and the texture decode jobs (async texture upload, defined with the texture code).
+bool TexDecode_Pending();
+bool TexDecode_WorkerDrain(unsigned workerIdx);
 
 void GuardWorker(unsigned workerIdx)
 {
@@ -2219,7 +2226,7 @@ void GuardWorker(unsigned workerIdx)
             std::unique_lock<std::mutex> lk(gp.mx);
             gp.wake.wait(lk, [&] {
                 return gp.generation != seen || ParRec_PendingChunks() ||
-                       Prezero_Pending();
+                       Prezero_Pending() || TexDecode_Pending();
             });
             seen = gp.generation;
         }
@@ -2227,6 +2234,10 @@ void GuardWorker(unsigned workerIdx)
         // Record chunks FIRST: a chunk blocks THIS frame's submit where a guard job
         // is a prediction for the next frame — the priorities are not symmetric.
         ParRec_WorkerDrain(workerIdx);
+        // Texture decode is also for THIS frame's submit (draws sampled the slots); it
+        // comes before the pre-zero and the next-frame guard prediction.
+        if (TexDecode_Pending())
+            TexDecode_WorkerDrain(workerIdx);
         // ...then the pre-zero, which is for THIS frame and which the pump will start
         // asking for at its first draw. A guard job is a prediction for the NEXT frame,
         // so it is the lowest priority of the three.
@@ -2248,6 +2259,8 @@ void GuardWorker(unsigned workerIdx)
             // dispatch of hashes.
             if (ParRec_PendingChunks())
                 ParRec_WorkerDrain(workerIdx);
+            if (TexDecode_Pending())
+                TexDecode_WorkerDrain(workerIdx);
             if (Prezero_Pending())
                 Prezero_WorkerDrain();
         }
@@ -3159,6 +3172,113 @@ struct PipelineKeyHash
             h ^= h >> 29;
         }
         return size_t(h);
+    }
+};
+
+// THE PIPELINE TABLE IS A FLAT OPEN-ADDRESSED TABLE TOO, not a std::unordered_map.
+//
+// GetPipeline is called once per DRAW (~5,500 a frame outdoors) after the one-entry
+// front cache misses. A `std::unordered_map<PipelineKey, VkPipeline>` allocates a node
+// per entry, so every probe chases a bucket pointer into a separate node and then reads
+// a 56-byte key from that node: two dependent misses before a compare. The key is
+// already a padding-free 56-byte POD, so a slot can hold the state byte first, the key
+// in the same cache line, and the VkPipeline handle after it — one line for the probe,
+// the next only on a hit. No erases: pipelines live for the process, so there are no
+// tombstones and the probe stops only at an empty slot.
+struct PipelineTable
+{
+    struct Slot
+    {
+        uint8_t state = 0;        // 0 = empty, 1 = live
+        uint8_t pad[7] = {};
+        PipelineKey key{};
+        VkPipeline pipeline = VK_NULL_HANDLE;
+    };
+    std::vector<Slot> slots;
+    uint32_t mask = 0;
+    uint32_t live = 0;
+
+    bool empty() const { return live == 0; }
+    size_t size() const { return live; }
+
+    VkPipeline* find(const PipelineKey& key)
+    {
+        if (!mask)
+            return nullptr;
+        uint32_t i = uint32_t(PipelineKeyHash{}(key)) & mask;
+        for (;;)
+        {
+            Slot& s = slots[i];
+            if (!s.state)
+                return nullptr;
+            if (s.key == key)
+                return &s.pipeline;
+            i = (i + 1) & mask;
+        }
+    }
+
+    bool count(const PipelineKey& key) const
+    {
+        if (!mask)
+            return false;
+        uint32_t i = uint32_t(PipelineKeyHash{}(key)) & mask;
+        for (;;)
+        {
+            const Slot& s = slots[i];
+            if (!s.state)
+                return false;
+            if (s.key == key)
+                return true;
+            i = (i + 1) & mask;
+        }
+    }
+
+    // Emplace semantics: an existing key keeps its first pipeline, matching the
+    // std::unordered_map this replaces (a duplicate async build is dropped).
+    void emplace(const PipelineKey& key, VkPipeline pipeline)
+    {
+        if (!mask || uint64_t(live + 1) * 10 > uint64_t(mask + 1) * 7)
+            Grow();
+        uint32_t i = uint32_t(PipelineKeyHash{}(key)) & mask;
+        for (;;)
+        {
+            Slot& s = slots[i];
+            if (!s.state)
+            {
+                s.state = 1;
+                s.key = key;
+                s.pipeline = pipeline;
+                ++live;
+                return;
+            }
+            if (s.key == key)
+                return;
+            i = (i + 1) & mask;
+        }
+    }
+
+    template <class F>
+    void ForEach(F f) const
+    {
+        for (const Slot& s : slots)
+            if (s.state)
+                f(s.key, s.pipeline);
+    }
+
+  private:
+    void Grow()
+    {
+        const uint32_t oldCap = mask ? mask + 1 : 0;
+        std::vector<Slot> old = std::move(slots);
+        uint32_t cap = oldCap ? oldCap * 2 : 256;
+        while (uint64_t(live + 1) * 10 > uint64_t(cap) * 7)
+            cap *= 2;
+        slots.assign(cap, Slot{});
+        mask = cap - 1;
+        live = 0;
+        for (const Slot& s : old)
+            if (s.state)
+                emplace(s.key, s.pipeline);
     }
 };
 
@@ -4271,12 +4391,23 @@ inline uint64_t FlatMix(uint64_t x)
 constexpr uint32_t kFlatTomb = 0x80000000u;
 constexpr uint32_t kFlatGenMask = 0x7FFFFFFFu;
 
+// THE SLOTS ARE PACKED (structure of arrays -> array of structs). The three-array form
+// it replaced touched gens[i], keys[i] and vals[i] as three separate lines for every
+// probe and a fourth for every hit, and UploadStream runs this ~40-50k times a crowd
+// frame. One Slot puts the generation, the key and the value together so an empty probe
+// reads one line and a hit reads the same line (the key-and-generation prefix) plus the
+// value beside it. The generation slot state is unchanged: its top bit still means
+// tombstone, and a probe still stops only on an older generation.
 template <class V>
 struct FlatCache
 {
-    std::vector<uint64_t> keys;
-    std::vector<uint32_t> gens;
-    std::vector<V> vals;
+    struct Slot
+    {
+        uint64_t key = 0;
+        uint32_t gen = 0;
+        V val{};
+    };
+    std::vector<Slot> slots;
     uint32_t mask = 0;
     uint32_t gen = 1;
     uint32_t live = 0;
@@ -4292,7 +4423,8 @@ struct FlatCache
     {
         if (gen >= kFlatGenMask)
         {
-            std::fill(gens.begin(), gens.end(), 0u);
+            for (Slot& s : slots)
+                s.gen = 0;
             gen = 1;
         }
         else
@@ -4318,11 +4450,12 @@ struct FlatCache
         for (;;)
         {
             ++g_flatCacheProbes;
-            const uint32_t g = gens[i];
+            const Slot& s = slots[i];
+            const uint32_t g = s.gen;
             if ((g & kFlatGenMask) != gen)
                 return nullptr;
-            if (g == gen && keys[i] == k)
-                return &vals[i];
+            if (g == gen && s.key == k)
+                return &slots[i].val;
             i = (i + 1) & mask;
         }
     }
@@ -4338,13 +4471,13 @@ struct FlatCache
         uint32_t firstTomb = UINT32_MAX;
         for (;;)
         {
-            const uint32_t g = gens[i];
+            const uint32_t g = slots[i].gen;
             if ((g & kFlatGenMask) != gen)
                 break;                                  // empty: the key is not present
-            if (g == gen && keys[i] == key)
+            if (g == gen && slots[i].key == key)
             {
-                vals[i] = v;
-                return &vals[i];
+                slots[i].val = v;
+                return &slots[i].val;
             }
             if (firstTomb == UINT32_MAX && g == (gen | kFlatTomb))
                 firstTomb = i;                          // reusable, but only once the
@@ -4355,11 +4488,12 @@ struct FlatCache
             i = firstTomb;
             --tombs;
         }
-        keys[i] = key;
-        gens[i] = gen;
-        vals[i] = v;
+        Slot& s = slots[i];
+        s.key = key;
+        s.gen = gen;
+        s.val = v;
         ++live;
-        return &vals[i];
+        return &s.val;
     }
 
     // Erase by key. Tombstones rather than backward-shift deletion: erases are rare in
@@ -4373,12 +4507,12 @@ struct FlatCache
         uint32_t i = uint32_t(FlatMix(key)) & mask;
         for (;;)
         {
-            const uint32_t g = gens[i];
+            const uint32_t g = slots[i].gen;
             if ((g & kFlatGenMask) != gen)
                 return;
-            if (g == gen && keys[i] == key)
+            if (g == gen && slots[i].key == key)
             {
-                gens[i] = gen | kFlatTomb;
+                slots[i].gen = gen | kFlatTomb;
                 --live;
                 ++tombs;
                 return;
@@ -4404,14 +4538,12 @@ struct FlatCache
         std::vector<uint64_t> ok;
         std::vector<V> ov;
         for (uint32_t i = 0; mask && i <= mask; ++i)
-            if (gens[i] == gen)
+            if (slots[i].gen == gen)
             {
-                ok.push_back(keys[i]);
-                ov.push_back(vals[i]);
+                ok.push_back(slots[i].key);
+                ov.push_back(slots[i].val);
             }
-        keys.assign(cap, 0);
-        gens.assign(cap, 0);
-        vals.assign(cap, V{});
+        slots.assign(cap, Slot{});
         mask = cap - 1;
         live = 0;
         tombs = 0;
@@ -4433,8 +4565,8 @@ struct FlatCache
     void ForEach(F f) const
     {
         for (uint32_t i = 0; i <= mask && mask; ++i)
-            if (gens[i] == gen)
-                f(keys[i], vals[i]);
+            if (slots[i].gen == gen)
+                f(slots[i].key, slots[i].val);
     }
 
   private:
@@ -4447,10 +4579,10 @@ struct FlatCache
         ok.reserve(live);
         ov.reserve(live);
         for (uint32_t i = 0; i < oldCap; ++i)
-            if (gens[i] == gen)
+            if (slots[i].gen == gen)
             {
-                ok.push_back(keys[i]);
-                ov.push_back(vals[i]);
+                ok.push_back(slots[i].key);
+                ov.push_back(slots[i].val);
             }
         // Doubling only when the LIVE population justifies it: a table whose growth was
         // triggered by tombstones is rehashed at the same size instead, which is what
@@ -4458,9 +4590,7 @@ struct FlatCache
         uint32_t cap = oldCap ? oldCap : 1024;
         while (live + 1 > (cap * 7) / 10)
             cap *= 2;
-        keys.assign(cap, 0);
-        gens.assign(cap, 0);
-        vals.assign(cap, V{});
+        slots.assign(cap, Slot{});
         mask = cap - 1;
         live = 0;
         tombs = 0;
@@ -4758,12 +4888,19 @@ struct RetiredImage
 // and CW_VK_ORDER_POISON still must fail it.
 //
 // CW_VK_PAR_RECORD=1 is the arm (OFF by default until its 3v3 exists — part 87 §3's
-// rule); CW_VK_RECORD_CHUNK=N sets the chunk size (default 512). Inert without
+// rule); CW_VK_RECORD_CHUNK=N sets the chunk size (default 512, 2048 on macOS). Inert without
 // workers, and refused (loudly) under CW_VK_NO_DRIVER_RECORD, whose measurement this
 // path would silently distort.
 struct DrawCapture
 {
     static constexpr uint32_t kMaxBinds = 16;   // == BoundState::kMaxTrackedBindings
+    // User-provided and empty ON PURPOSE: the capture is filled field by field after
+    // emplace_back, and `emplace_back()` with no arguments value-initialises an
+    // aggregate — a ~456-byte zero-fill per draw that would replace the copy this
+    // avoids with a cheaper copy of the same size. A user-provided default constructor
+    // leaves the POD members uninitialised, exactly like the local `DrawCapture cap;`
+    // this used to be.
+    DrawCapture() {}
     VkPipeline pipeline;
     VkViewport viewport;
     VkRect2D scissor;
@@ -4885,6 +5022,11 @@ struct FrameSlot
     Buffer wb;
     VkDeviceSize wbUsed = 0;
 };
+
+// The frame command buffer's reset off cw-draw; defined with the parallel-record state.
+void CbReset_Post(uint32_t slot);
+bool CbReset_SharedPool();
+
 // Two is the whole design: the CPU records one frame while the GPU executes one. Deeper
 // pipelining buys nothing here and costs a whole arena each — the GPU is 16.5 ms against
 // the CPU's 27.7, so one frame of overlap already hides all of it (§6ar).
@@ -4939,6 +5081,12 @@ struct SwapchainState
     // operator saw it as "issue appearing at the top of debug menu from time to time";
     // the other half of it, silently, was TEXTURES getting overlay bytes.
     Buffer overlayStage;
+    // The F6 pacing graph (host/pacing_graph.h): an opaque panel rasterised on the CPU and
+    // copied straight into the swapchain image, so it needs no blend and no capture. One
+    // upload buffer per frame slot plus one, so the CPU never rewrites bytes a frame
+    // still in flight is copying from. Allocated the first time the graph is shown.
+    Buffer graphStage[kMaxFramesInFlight + 1];
+    uint32_t graphSlot = 0;
     // The frame BEHIND the panel, captured one frame earlier so the blend has something
     // to blend against. See the composite for why a frame of staleness is the right price.
     Image bgImage;
@@ -4962,9 +5110,23 @@ struct Renderer
     PFN_vkSetDebugUtilsObjectNameEXT setObjectName = nullptr;
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t queueFamily = 0;
+    // Texture upload copy queue, off unless CW_VK_COPY_QUEUE=1. Only enabled on
+    // devices that expose a dedicated transfer family; on MoltenVK's single family it
+    // stays off and upload copies keep the existing same-queue ordering.
+    VkQueue copyQueue = VK_NULL_HANDLE;
+    uint32_t copyFamily = UINT32_MAX;
+    bool copyQueueOn = false;
+    VkCommandPool texCopyPool = VK_NULL_HANDLE;
+    VkSemaphore texCopyTimeline = VK_NULL_HANDLE;
+    uint64_t texCopyValue = 0;      // last timeline value a copy submit will signal
+    uint64_t texCopyWaited = 0;     // last value the graphics queue has waited on
     VkPhysicalDeviceMemoryProperties memProps{};
 
     VkCommandPool cmdPool = VK_NULL_HANDLE;
+    // One pool PER FRAME SLOT for that slot's command buffer and nothing else, so the
+    // slot can be reset on `cw-cbreset` while `cw-draw` records from another pool (see
+    // CbReset_Post). Equal to `cmdPool` under CW_VK_SHARED_FRAME_POOL=1.
+    VkCommandPool framePool[kMaxFramesInFlight] = {};
     // The slot the frame currently being recorded belongs to, and that slot's command
     // buffer and fence hoisted out so the ~30 `R->cmd` call sites do not each have to
     // know the ring exists. Assigned in BeginFrame and nowhere else.
@@ -5109,15 +5271,23 @@ struct Renderer
         // Overwriting `at` was correct for exactly as long as the submit was
         // synchronous: the draws reading it were recorded in an earlier frame whose
         // fence had been waited on. With frames in flight that stops being true, and the
-        // failure is a wrong mesh with no error anywhere. Two slots and an alternation
-        // are enough — when frame N+1 is being recorded, frame N-1 has provably retired
-        // (that is the ring's invariant), so the only slot that can still be read is the
-        // one frame N used, which is the other one.
+        // failure is a wrong mesh with no error anywhere. So a rewritten stream rotates
+        // through ONE SLOT PER FRAME IN FLIGHT. While frame F is recorded, the ring has
+        // retired only frames up to F - framesInFlight. With k slots, the one about to be
+        // overwritten was last read by frame F - k at the latest, so k = framesInFlight is
+        // exactly enough and one fewer is a race.
+        //
+        // This was two slots whatever the count, and correct only for two: at three, a
+        // stream rewritten every frame overwrote what frame F-2 could still be reading.
+        // Case Zero has the same code and defaults to three on macOS.
         //
         // Lazy because it is rare: ~20 streams a frame go stale out of a store holding
         // thousands, so allocating a twin for every entry would double the store to
         // protect 1% of it.
-        VkDeviceSize alt = VkDeviceSize(-1);
+        //
+        // The spare slots, most recently used first; [framesInFlight - 2] is the oldest.
+        VkDeviceSize alt[kMaxFramesInFlight - 1] = { VkDeviceSize(-1), VkDeviceSize(-1) };
+        static_assert(kMaxFramesInFlight == 3, "one initialiser per spare slot, above");
         uint64_t mirrorSeq = 0;  // `mirrorGen` when `at` was last written (part 106)
         uint64_t guard = 0;      // StreamGuard over the guest bytes when it was copied
         uint64_t lastFrame = 0;  // for the age report; not an eviction policy yet
@@ -5328,7 +5498,17 @@ struct Renderer
     } bound;
     // --- parallel record (part 89; the block comment is at DrawCapture) -----------
     bool parRec = false;              // CW_VK_PAR_RECORD=1 and workers exist
-    uint32_t parRecChunk = 512;       // CW_VK_RECORD_CHUNK
+    // CW_VK_RECORD_CHUNK. 2048 ON macOS (Case Zero 0e5edc3): each chunk is its own
+    // dynamic-rendering instance, and MoltenVK pays a render-pass begin/end per instance.
+    // Case Zero measured GPU time 7.1-7.4 -> 6.8 ms on frames of 8,000 draws or more, with
+    // the frame median unchanged. A smaller crowd fills fewer chunks, so expect less here
+    // (docs/imported-fixes.md section 21). CW_VK_RECORD_CHUNK=512 is the control; other
+    // platforms keep 512, unmeasured there.
+#if defined(__APPLE__)
+    uint32_t parRecChunk = 2048;
+#else
+    uint32_t parRecChunk = 512;
+#endif
     bool capActive = false;           // the OPEN pass is being captured, not recorded
     uint32_t capPassInstances = 0;    // instances this pass has produced so far
     std::vector<DrawCapture> capBuf;  // the pump's accumulating chunk
@@ -5392,6 +5572,130 @@ struct Renderer
     // point). rtEnabled is the fact new code gates on; rtSupported is only the
     // probe.
     bool rtEnabled = false;
+    // PRESENT PACING (Pace_* below, runtime/gpu/present_pacing.h for the arithmetic) and
+    // CW_VK_PACE_STATS=1, FRAME PACING AS THE DISPLAY SAW IT. Every present carries a
+    // timing request; the presentation engine reports when each one actually reached the
+    // display, and the gap between consecutive ones, in refresh cycles, is the pacing: at
+    // a 60 fps cap on a 120 Hz display every gap should be 2.
+    //
+    // TWO BACKENDS, chosen at device creation (Pace_ChooseBackend), the first that works:
+    //   VK_EXT_present_timing   the ratified cross-vendor extension (2025): absolute
+    //                           target times on a time domain the swapchain names, and
+    //                           per-stage feedback. NVIDIA's Windows driver 621.47 has it.
+    //   VK_GOOGLE_display_timing  the older one: MoltenVK answers it from each
+    //                           CAMetalDrawable's presentedTime (the macOS path since
+    //                           2026-12), and Mesa offers it on some Linux WSI paths.
+    // Neither means no pacing and no display-timing stats, said once at start-up;
+    // VK_KHR_present_wait still feeds the F6 graph either way.
+    struct Pace
+    {
+        enum class Backend
+        {
+            None,
+            PresentTiming,   // VK_EXT_present_timing
+            DisplayTiming,   // VK_GOOGLE_display_timing
+        };
+        Backend backend = Backend::None;
+        bool surfaceCaps2 = false;  // the instance has VK_KHR_get_surface_capabilities2
+        bool stats = false;         // CW_VK_PACE_STATS=1: print the histogram
+        bool pacing = false;        // schedule each present (CW_VK_PRESENT_PACING=0: off)
+        bool fractional = true;     // CW_VK_PACE_FRACTIONAL=0: whole ratios only
+        // VK_GOOGLE_display_timing
+        PFN_vkGetRefreshCycleDurationGOOGLE refreshCycle = nullptr;
+        PFN_vkGetPastPresentationTimingGOOGLE pastTiming = nullptr;
+        uint32_t nextId = 1;
+#if defined(VK_EXT_present_timing)
+        // VK_EXT_present_timing
+        PFN_vkSetSwapchainPresentTimingQueueSizeEXT setQueueSize = nullptr;
+        PFN_vkGetSwapchainTimingPropertiesEXT timingProps = nullptr;
+        PFN_vkGetSwapchainTimeDomainPropertiesEXT timeDomains = nullptr;
+        PFN_vkGetPastPresentationTimingEXT pastTimingExt = nullptr;
+        VkPresentStageFlagsEXT stage = 0;     // the one stage queried and targeted
+        uint64_t timingPropsCounter = UINT64_MAX;
+#endif
+        // This swapchain's timing setup (Pace_SwapchainCreated): false means no timing
+        // request is attached to its presents.
+        bool swapchainReady = false;
+        uint64_t timeDomainId = 0;
+        PresentPacing::Clock clock = PresentPacing::Clock::Unknown;   // the timestamps' clock
+        uint32_t outstanding = 0;   // presents whose feedback has not come back
+        // THE TIMEBASE CHECK. A target is only meaningful on the presentation engine's
+        // own clock; the first 16 reported display times are compared with the host
+        // clock they are supposed to be on, and scheduling stays off until they agree
+        // (and for the run, loudly, if they do not).
+        uint32_t timebaseSamples = 0, timebaseBad = 0;
+        bool timebaseOk = false, timebaseFailed = false;
+        uint64_t refreshNs = 0, lastActualNs = 0;
+        PresentPacing::Scheduler sched;
+        // VK_EXT_present_timing's RELATIVE form (present_pacing.h HoldCadence), used where
+        // the surface offers relative targets but not absolute ones or no host-readable
+        // time domain: each frame is asked for (holds - 1/2) refreshes after the previous
+        // frame's scanout. No clock, so no timebase check.
+        bool absoluteOk = false, relativeOk = false;   // what device + surface offer
+        bool relative = false;                          // this swapchain uses the relative form
+        PresentPacing::HoldCadence cadence;
+        // CW_VK_PACE_LOW_LATENCY=0 turns this off: how far ahead a frame is scheduled
+        // then follows the frame period again, not what the frame needs.
+        bool lowLatency = true;
+        PresentPacing::LeadControl lead;
+        // The relative form's schedule, by present id: how many refreshes each present was
+        // asked to hold its predecessor for, and whether it had the slack to make it. With
+        // the time the newest one reached the display they predict when the next will show.
+        struct Hold
+        {
+            uint64_t id = 0;
+            uint32_t holds = 0;
+            bool expected = false;
+        };
+        Hold holds[16];
+        // CW_VK_PACE_TRACE=file: one line per reported present, all times on P.clock.
+        FILE* trace = nullptr;
+        struct Sent
+        {
+            uint32_t id = 0;
+            uint64_t waitId = 0, beforeNs = 0, afterNs = 0, targetNs = 0;
+        };
+        Sent sent[64];
+        uint64_t judgedId = 0, judgedNs = 0;   // the last present checked for lateness
+        uint64_t catchups = 0;   // presents sent ASAP because the display fell behind
+        // The last policy logged, so a change of cap or refresh prints one line.
+        PresentPacing::Mode loggedMode = PresentPacing::Mode::Off;
+        uint64_t loggedFrameNs = 0, loggedRefreshNs = 0;
+        uint64_t lateTargets = 0;   // reported later than their target by over half a refresh
+        uint64_t hist[6] = {};      // gaps of 1..5 refreshes, then 6+
+        uint64_t presented = 0;
+    } pace;
+    // VK_KHR_present_wait: WHEN EACH FRAME REACHED THE DISPLAY, on every platform whose
+    // driver offers it. Each present carries a VkPresentIdKHR; a waiter thread blocks in
+    // vkWaitForPresentKHR on each id in turn and the interval between completions is the
+    // display's frame interval, which the F6 pacing graph plots (host/pacing_graph.h) and
+    // which story 1.4's pacer will measure itself against. CW_VK_NO_PRESENT_WAIT=1 is the
+    // control (the graph then plots present-call intervals and says CPU).
+    struct PresentWait
+    {
+        bool on = false;
+        PFN_vkWaitForPresentKHR wait = nullptr;
+        uint64_t nextId = 1;   // strictly increasing across swapchains, as the spec needs
+        std::mutex m;
+        std::condition_variable cv;
+        struct Item
+        {
+            VkSwapchainKHR swapchain;
+            uint64_t id, postNs;
+        };
+        std::deque<Item> queue;
+        bool busy = false;     // the waiter is inside vkWaitForPresentKHR
+        bool started = false;
+        uint64_t completed = 0, timeouts = 0, dropped = 0;
+        // The newest id seen to reach the display: the present pacer's measure of how
+        // far the display has fallen behind the presents (Pace_Target).
+        std::atomic<uint64_t> lastDoneId{ 0 };
+        std::atomic<uint64_t> lastDoneNs{ 0 };   // when (steady clock); written before the id
+        // Present call to display, summed for CW_VK_PACE_STATS: the delay pacing adds
+        // shows here, in every arm and on every backend.
+        std::atomic<uint64_t> doneNs[64] = {};   // by id, on Pace::clock (CW_VK_PACE_TRACE)
+        std::atomic<uint64_t> latencySumNs{ 0 }, latencyMaxNs{ 0 }, latencyCount{ 0 };
+    } pw;
     // How many pixel shaders got a route (b) variant module. Zero means RT shadows
     // cannot engage whatever the settings row says, and the tier read says so once.
     uint32_t rtVariants = 0;
@@ -5481,7 +5785,7 @@ struct Renderer
     // stream cache's is; both are filled at load time, which costs nothing at run time.
     FlatCache<ShaderMeta> shaders;
     std::map<uint64_t, ShaderMeta> shadersMap;
-    std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> pipelines;
+    PipelineTable pipelines;
     // ...with a one-entry front cache, because consecutive draws routinely share a
     // pipeline (same shader pair, same blend/depth state) and a 48-byte compare is three
     // SIMD instructions against a hash plus a bucket probe. Its hit rate is COUNTED
@@ -5535,6 +5839,13 @@ struct Renderer
     // 2D heap fill mid-session and serve white (gotcha 192), so the two counters are kept
     // apart to keep that failure legible.
     uint32_t nextCubeSlot = 1;   // slot 0 is the 1x1 white cube dummy
+    // Slots the LRU reclaimer freed whose new texture then failed to build (Case Zero #21).
+    // The counters above only ever describe never-used slots, so a recycled slot that
+    // goes unused comes back HERE, never by decrementing a counter: once the heap is
+    // full the counter sits at g_maxDescriptors, and `--nextSlot` would re-issue
+    // g_maxDescriptors-1 while a live texture or snapshot still owns it.
+    std::vector<uint32_t> freeTextureSlots;
+    std::vector<uint32_t> freeCubeSlots;
 
     // CW_VK_DRAW_CENSUS — the frame whose every draw is being listed, and the file it
     // goes to. Zero means disarmed, which is every frame until F9 is pressed.
@@ -6256,7 +6567,7 @@ void PersistClear()
 // Forward declarations for the store mirror (part 106); both are defined further down.
 bool CreateBuffer(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage,
                   VkMemoryPropertyFlags props, bool deviceAddress,
-                  const char* vramName = nullptr);
+                  const char* vramName = nullptr, bool concurrentWithCopy = false);
 VkBufferUsageFlags PersistUsage();
 
 // Queue a host-store range for the mirror and stamp the entry (part 106).
@@ -6302,12 +6613,29 @@ void CreateStoreMirror()
     }
     R->mirrorPending.clear();
     static const bool off = EnvOn("CW_VK_NO_STORE_MIRROR");
-    if (off || !R->persistOn || !R->persist.buffer)
+    // macOS: OFF BY DEFAULT (Case Zero d6125ca). The mirror keeps a discrete card from
+    // fetching vertices over PCIe. Apple silicon has one memory, which the GPU already
+    // reads the store from, so the mirror was a second 1 GB copy of it plus a copy per
+    // slot. CW_VK_STORE_MIRROR=1 brings it back; CW_VK_NO_STORE_MIRROR=1 wins over it.
+    // macOS only: an AMD APU's device-local heap is a separate carve-out, where the
+    // mirror may still pay, and nobody has measured it there.
+#if defined(__APPLE__)
+    static const bool appleOff = !EnvOn("CW_VK_STORE_MIRROR");
+#else
+    static const bool appleOff = false;
+#endif
+    if (off || appleOff || !R->persistOn || !R->persist.buffer)
     {
-        if (off)
+        static bool said = false;   // this runs again after every growth of the store
+        if (off && !said)
             fprintf(stderr, "[vk] CW_VK_NO_STORE_MIRROR=1 — the stream store stays in "
                             "system RAM and the GPU fetches every vertex over PCIe (the "
                             "part-105 renderer, same binary)\n");
+        else if (appleOff && !said)
+            fprintf(stderr, "[vk] stream store mirror OFF on macOS (unified memory: it "
+                            "would duplicate the store in the same RAM). "
+                            "CW_VK_STORE_MIRROR=1 turns it on\n");
+        said = true;
         return;
     }
     VkDeviceSize heapBytes = 0;
@@ -6628,13 +6956,20 @@ uint32_t FindMemoryTypePreferDevice(uint32_t typeBits, VkMemoryPropertyFlags pro
 
 bool CreateBuffer(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage,
                   VkMemoryPropertyFlags props, bool deviceAddress,
-                  const char* vramName)
+                  const char* vramName, bool concurrentWithCopy)
 {
     b.size = size;
     VkBufferCreateInfo ci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     ci.size = size;
     ci.usage = usage | (deviceAddress ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
     ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    uint32_t copyFamilies[2] = { R->queueFamily, R->copyFamily };
+    if (concurrentWithCopy && R->copyQueueOn && R->copyFamily != R->queueFamily)
+    {
+        ci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        ci.queueFamilyIndexCount = 2;
+        ci.pQueueFamilyIndices = copyFamilies;
+    }
     VK_CHECK(vkCreateBuffer(R->device, &ci, nullptr, &b.buffer), "vkCreateBuffer");
 
     VkMemoryRequirements req{};
@@ -6776,6 +7111,11 @@ struct ImgBlock
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkDeviceSize size = 0, used = 0;
 };
+// CreateImage is called by the texture-decode workers as well as cw-draw now (image
+// creation is part of the decode work moved off the frame thread). The block list and
+// the g_ci* counters are single-writer state, so the whole function serializes on this
+// — vkCreateImage is a few microseconds and never on a hot per-draw path.
+std::mutex g_createImageMx;
 std::vector<ImgBlock> g_imgBlocks;
 // 32 MB. The route places 392 MB of texture images, so this is ~13 allocations where there
 // were 2,424, and the worst case wasted is one partly-filled block. Bigger blocks would
@@ -6792,8 +7132,10 @@ bool CreateImage(Image& img, uint32_t w, uint32_t h, VkFormat format,
                  uint32_t depthExtent = 1,
                  VkComponentMapping components = VkComponentMapping{},
                  uint32_t levels = 1, bool poolMemory = false,
-                 VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT)
+                 VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
+                 bool concurrentWithCopy = false)
 {
+    std::lock_guard<std::mutex> createLock(g_createImageMx);
     img.width = w;
     img.height = h;
     img.layers = layers;
@@ -6824,6 +7166,15 @@ bool CreateImage(Image& img, uint32_t w, uint32_t h, VkFormat format,
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     ci.usage = usage;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint32_t copyFamilies[2] = { R->queueFamily, R->copyFamily };
+    if (concurrentWithCopy && R->copyQueueOn && R->copyFamily != R->queueFamily)
+    {
+        // Guest textures are copied on the dedicated transfer queue and sampled on the
+        // graphics queue: concurrent sharing avoids per-submit queue-family ownership.
+        ci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        ci.queueFamilyIndexCount = 2;
+        ci.pQueueFamilyIndices = copyFamilies;
+    }
     if (viewType == VK_IMAGE_VIEW_TYPE_CUBE)
         ci.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     // THE FOUR CALLS, TIMED SEPARATELY (part 77). `CreateImage` is 69% of the texture
@@ -6891,8 +7242,10 @@ bool CreateImage(Image& img, uint32_t w, uint32_t h, VkFormat format,
             }
             else
             {
-                Count("image: memory BLOCK allocation failed — this image took a "
-                      "dedicated allocation");
+                // A log line, not Count(): a worker can be here, and only cw-draw may
+                // write the counters.
+                fprintf(stderr, "[vk] image: memory BLOCK allocation failed — this image "
+                                "took a dedicated allocation\n");
             }
         }
     }
@@ -7581,6 +7934,631 @@ static void PrintDriverLine(const DeviceCaps& c, const char* tag)
 // ===================================================================================
 // Device bring-up
 // ===================================================================================
+// ---- PRESENT PACING (Renderer::Pace; the arithmetic is gpu/present_pacing.h) -------
+//
+// The flow, per present: Pace_Target names the refresh the frame is for (or 0),
+// Pace_AttachTiming puts that and a feedback request on the present, and Pace_Collect,
+// after the present, drains the display times the engine has reported since: they
+// anchor the refresh grid, verify the timebase and feed CW_VK_PACE_STATS. Nothing here
+// waits: the feedback is whatever has arrived, and a present with no anchor yet goes
+// out as soon as possible.
+
+// The presentation engine's refresh period, mirrored for other threads
+// (VkRenderer_PresentRefreshNs: the window thread's refresh-aware frame caps). 0 between
+// swapchains, so a move to another monitor falls back to the OS's figure until the new
+// swapchain's first read.
+std::atomic<uint64_t> g_presentRefreshNs{ 0 };
+
+// After the device exists: the backend's entry points, and the one line that says what
+// engaged. A backend whose entry points do not resolve stands down, loudly.
+void Pace_ResolveEntryPoints()
+{
+    using B = Renderer::Pace::Backend;
+    auto& P = R->pace;
+    if (P.backend == B::DisplayTiming)
+    {
+        P.refreshCycle = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
+            vkGetDeviceProcAddr(R->device, "vkGetRefreshCycleDurationGOOGLE"));
+        P.pastTiming = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
+            vkGetDeviceProcAddr(R->device, "vkGetPastPresentationTimingGOOGLE"));
+        if (!P.refreshCycle || !P.pastTiming)
+            P.backend = B::None;
+        // VK_GOOGLE_display_timing does not name its clock. The platform's convention
+        // is assumed and then CHECKED against the first reported times (Pace_Collect):
+        // MoltenVK reports CLOCK_UPTIME_RAW, Mesa CLOCK_MONOTONIC.
+#if defined(_WIN32)
+        P.clock = PresentPacing::Clock::Qpc;
+#elif defined(__APPLE__)
+        P.clock = PresentPacing::Clock::UptimeRaw;
+#else
+        P.clock = PresentPacing::Clock::Monotonic;
+#endif
+    }
+#if defined(VK_EXT_present_timing)
+    else if (P.backend == B::PresentTiming)
+    {
+        P.setQueueSize = reinterpret_cast<PFN_vkSetSwapchainPresentTimingQueueSizeEXT>(
+            vkGetDeviceProcAddr(R->device, "vkSetSwapchainPresentTimingQueueSizeEXT"));
+        P.timingProps = reinterpret_cast<PFN_vkGetSwapchainTimingPropertiesEXT>(
+            vkGetDeviceProcAddr(R->device, "vkGetSwapchainTimingPropertiesEXT"));
+        P.timeDomains = reinterpret_cast<PFN_vkGetSwapchainTimeDomainPropertiesEXT>(
+            vkGetDeviceProcAddr(R->device, "vkGetSwapchainTimeDomainPropertiesEXT"));
+        P.pastTimingExt = reinterpret_cast<PFN_vkGetPastPresentationTimingEXT>(
+            vkGetDeviceProcAddr(R->device, "vkGetPastPresentationTimingEXT"));
+        if (!P.setQueueSize || !P.timingProps || !P.timeDomains || !P.pastTimingExt)
+            P.backend = B::None;
+    }
+#endif
+    else
+        return;   // nothing was wanted, or Pace_ChooseBackend already said why not
+    if (P.backend == B::None)
+    {
+        fprintf(stderr, "[pace] the display-timing entry points did not resolve: no "
+                        "present pacing and no display-timing stats\n");
+        return;
+    }
+    fprintf(stderr, "[pace] present pacing %s via %s (CW_VK_PRESENT_PACING=0 is the "
+                    "control; CW_VK_PACE_FRACTIONAL=0 keeps whole ratios only); stats %s\n",
+            P.pacing ? (P.fractional ? "ON when a frame cap is below the refresh rate"
+                                     : "ON for whole-refresh caps only")
+                     : "OFF",
+            P.backend == B::PresentTiming ? "VK_EXT_present_timing"
+                                          : "VK_GOOGLE_display_timing",
+            P.stats ? "every ~1200 presents" : "off (CW_VK_PACE_STATS=1)");
+}
+
+// The flags a new swapchain needs for the backend (VK_EXT_present_timing must be asked
+// for at creation; VK_GOOGLE_display_timing needs nothing).
+VkSwapchainCreateFlagsKHR Pace_SwapchainFlags()
+{
+#if defined(VK_EXT_present_timing)
+    if (R->pace.backend == Renderer::Pace::Backend::PresentTiming)
+        return VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
+#endif
+    return 0;
+}
+
+// After a swapchain is created: its feedback queue and its time domain. A swapchain
+// that cannot be set up presents with no timing requests (swapchainReady false), and
+// says why; the next rebuild tries again.
+void Pace_SwapchainCreated(VkSwapchainKHR sc)
+{
+    auto& P = R->pace;
+    P.swapchainReady = false;
+    P.outstanding = 0;
+    // The old swapchain's display times are no grid for this one: with VSync off they are
+    // at no fixed phase at all, and the first chain after VSync came back started on one.
+    P.lastActualNs = 0;
+    P.sched.Reset();
+    P.cadence.Reset();
+    P.lead.ResetWindow();
+    P.judgedId = P.judgedNs = 0;
+    if (P.backend == Renderer::Pace::Backend::DisplayTiming)
+    {
+        P.swapchainReady = true;
+        return;
+    }
+#if defined(VK_EXT_present_timing)
+    if (P.backend != Renderer::Pace::Backend::PresentTiming)
+        return;
+    // 32 outstanding reports: far more than the frames that can be queued (the
+    // swapchain's images), and Pace_AttachTiming stops asking before it fills.
+    VkResult qr = P.setQueueSize(R->device, sc, 32);
+    uint32_t n = 0;
+    VkSwapchainTimeDomainPropertiesEXT tdp{
+        VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT
+    };
+    VkResult dr = P.timeDomains(R->device, sc, &tdp, nullptr);
+    n = tdp.timeDomainCount;
+    std::vector<VkTimeDomainKHR> doms(n);
+    std::vector<uint64_t> ids(n);
+    tdp.pTimeDomains = doms.data();
+    tdp.pTimeDomainIds = ids.data();
+    if (dr == VK_SUCCESS && n)
+        dr = P.timeDomains(R->device, sc, &tdp, nullptr);
+    // A domain the host can read, so "now" and the target are on one clock. The
+    // swapchain-local and stage-local domains would need calibration against the host
+    // (vkGetCalibratedTimestampsKHR); none of the drivers this was written against
+    // offers only those, so that case stands down and names what it saw.
+    std::string seen;
+    PresentPacing::Clock clock = PresentPacing::Clock::Unknown;
+    uint64_t id = 0;
+    bool haveStageLocal = false;
+    uint64_t stageLocalId = 0;
+    for (uint32_t i = 0; i < tdp.timeDomainCount && i < n; ++i)
+    {
+        PresentPacing::Clock c = PresentPacing::Clock::Unknown;
+        switch (doms[i])
+        {
+            case VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR:
+                c = PresentPacing::Clock::Qpc; seen += " QPC"; break;
+            case VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR:
+                c = PresentPacing::Clock::Monotonic; seen += " MONOTONIC"; break;
+            case VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR:
+                c = PresentPacing::Clock::MonotonicRaw; seen += " MONOTONIC_RAW"; break;
+            case VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT:
+                seen += " PRESENT_STAGE_LOCAL";
+                if (!haveStageLocal)
+                    haveStageLocal = true, stageLocalId = ids[i];
+                break;
+            case VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT: seen += " SWAPCHAIN_LOCAL"; break;
+            default: seen += " other(" + std::to_string(int(doms[i])) + ")"; break;
+        }
+        if (clock == PresentPacing::Clock::Unknown && PresentPacing::ClockAvailable(c))
+        {
+            clock = c;
+            id = ids[i];
+        }
+    }
+    static std::string lastLogged;
+    std::string line;
+    // ABSOLUTE where the surface takes absolute targets and a domain the host can read;
+    // else RELATIVE, on the stage-local domain if there is one (its targets are
+    // durations, so its clock needs no calibration). Feedback times on a domain the host
+    // cannot read are taken as nanoseconds (what the stage-local domain reports); the
+    // gap histogram's first line shows whether they are.
+    P.relative = false;
+    if (qr == VK_SUCCESS && dr == VK_SUCCESS && clock == PresentPacing::Clock::Unknown &&
+        P.relativeOk && (haveStageLocal || tdp.timeDomainCount))
+    {
+        P.relative = true;
+        P.clock = PresentPacing::Clock::Unknown;
+        P.timeDomainId = haveStageLocal ? stageLocalId : ids[0];
+        P.swapchainReady = true;
+        P.timingPropsCounter = UINT64_MAX;
+        P.cadence.Reset();
+        char buf[320];
+        snprintf(buf, sizeof buf, "[pace] present timing RELATIVE on %s (time domains:%s): "
+                                  "each frame is placed a whole number of refreshes after "
+                                  "the previous one's scanout%s\n",
+                 haveStageLocal ? "the present-stage-local domain" : "the first domain",
+                 seen.c_str(),
+                 P.absoluteOk ? " (absolute targets need a host-readable domain)" : "");
+        line = buf;
+    }
+    else if (qr != VK_SUCCESS || dr != VK_SUCCESS || clock == PresentPacing::Clock::Unknown)
+    {
+        char buf[320];
+        snprintf(buf, sizeof buf, "[pace] this swapchain's present timing is NOT usable "
+                                  "(queue size %d, time domains %d:%s) — its presents carry "
+                                  "no timing requests\n",
+                 int(qr), int(dr), seen.empty() ? " none" : seen.c_str());
+        line = buf;
+    }
+    else
+    {
+        P.clock = clock;
+        P.timeDomainId = id;
+        P.swapchainReady = true;
+        P.timingPropsCounter = UINT64_MAX;   // re-read the refresh on the next collect
+        if (!P.absoluteOk)
+            P.relative = P.relativeOk;       // a host clock, but only relative targets
+        char buf[320];
+        snprintf(buf, sizeof buf, "[pace] present timing on %s (time domains:%s), feedback "
+                                  "at %s\n",
+                 PresentPacing::ClockName(clock), seen.c_str(),
+                 P.stage == VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT
+                     ? "first pixel out" : "first pixel visible");
+        line = buf;
+    }
+    if (line != lastLogged)   // a resize drag rebuilds dozens of times: say it once
+    {
+        fputs(line.c_str(), stderr);
+        lastLogged = line;
+    }
+#else
+    (void)sc;
+#endif
+}
+
+// The refresh period, re-read every ~120 presents rather than cached for the run: a
+// window dragged to another display keeps its swapchain when the pixel size happens to
+// match, and Low Power Mode or ProMotion can change a panel's rate under us. A stale
+// period puts the chain on the wrong grid. Returns false when the period is unknown.
+static bool Pace_ReadRefresh(bool force = false)
+{
+    auto& P = R->pace;
+    static uint32_t sinceQuery = 0;
+    if (P.refreshNs && !force && ++sinceQuery < 120)
+        return true;
+    sinceQuery = 0;
+    uint64_t ns = 0;
+    if (P.backend == Renderer::Pace::Backend::DisplayTiming)
+    {
+        VkRefreshCycleDurationGOOGLE rc{};
+        if (P.refreshCycle(R->device, R->swap.swapchain, &rc) == VK_SUCCESS)
+            ns = rc.refreshDuration;
+    }
+#if defined(VK_EXT_present_timing)
+    else
+    {
+        VkSwapchainTimingPropertiesEXT tp{ VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT };
+        uint64_t counter = 0;
+        const VkResult r = P.timingProps(R->device, R->swap.swapchain, &tp, &counter);
+        // refreshDuration 0 is the extension saying it does not know: variable refresh,
+        // or a compositor that will not say. Pacing then stands down (Pace_Target).
+        if (r == VK_SUCCESS || r == VK_INCOMPLETE)
+            ns = tp.refreshDuration;
+        P.timingPropsCounter = counter;
+    }
+#endif
+    // A CHANGE is a difference of more than 0.1%. VK_EXT_present_timing's period is
+    // MEASURED (NVIDIA 621.47 on a 144 Hz panel: 6.9433-6.9438 ms from one read to the
+    // next), and treating each wobble as a new display reset the cadence and printed a
+    // line every two seconds. A real change (another monitor, 120 -> 60 Hz in Low Power
+    // Mode) is a hundred times that. Small drifts still update the period, silently.
+    auto differs = [](uint64_t x, uint64_t y) {
+        if (!x || !y)
+            return x != y;
+        const uint64_t d = x > y ? x - y : y - x;
+        return d * 1000 > y;
+    };
+    // Logged only when the rate differs from the last one logged: a swapchain rebuild
+    // clears refreshNs, and a resize drag rebuilds dozens of times.
+    static uint64_t lastLoggedNs = UINT64_MAX;
+    if (lastLoggedNs == UINT64_MAX || differs(ns, lastLoggedNs))
+    {
+        if (ns)
+            fprintf(stderr, "[pace] display refresh %.4f ms (%.3f Hz)%s\n", double(ns) / 1e6,
+                    1e9 / double(ns),
+                    lastLoggedNs != UINT64_MAX ? " — changed; pacing re-anchors" : "");
+        else
+            fprintf(stderr, "[pace] display refresh UNKNOWN to the presentation engine "
+                            "(variable refresh?) — no pacing until it reports one\n");
+        lastLoggedNs = ns;
+    }
+    if (differs(ns, P.refreshNs))
+    {
+        P.lastActualNs = 0;     // the old grid's anchor means nothing now
+        P.sched.Reset();
+        P.cadence.Reset();
+    }
+    P.refreshNs = ns;
+    g_presentRefreshNs.store(ns, std::memory_order_relaxed);
+    return ns != 0;
+}
+
+static uint64_t SteadyNs(std::chrono::steady_clock::time_point t)
+{
+    return uint64_t(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+}
+
+// The policy in force: the cap (two vblanks) against the refresh.
+static PresentPacing::Policy Pace_Policy()
+{
+    return PresentPacing::Classify(uint64_t(Vd_VblankPeriodUs()) * 2000, R->pace.refreshNs,
+                                   R->pace.fractional);
+}
+
+// One reported display time (ns on P.clock), from either backend.
+static void Pace_Observe(uint64_t a, uint64_t targetNs)
+{
+    auto& P = R->pace;
+    if (!a)
+        return;
+    // THE TIMEBASE CHECK: a display time reported now is in the recent past on the
+    // right clock. The first 16 decide; more than 2 misfits and scheduling stays off.
+    if (!P.timebaseOk && !P.timebaseFailed && P.clock != PresentPacing::Clock::Unknown)
+    {
+        const uint64_t now = PresentPacing::ClockNowNs(P.clock);
+        const bool fits = now && a <= now + 2'000'000ull && now - a < 1'000'000'000ull;
+        P.timebaseBad += !fits;
+        if (++P.timebaseSamples >= 16)
+        {
+            if (P.timebaseBad <= 2)
+            {
+                P.timebaseOk = true;
+                fprintf(stderr, "[pace] timebase verified: display times are on %s "
+                                "(latest %.2f ms before now; %u of 16 misfit)\n",
+                        PresentPacing::ClockName(P.clock),
+                        now > a ? double(now - a) / 1e6 : 0.0, P.timebaseBad);
+            }
+            else
+            {
+                P.timebaseFailed = true;
+                fprintf(stderr, "[pace] the presentation engine's display times are NOT on "
+                                "%s (%u of 16 misfit; latest %lld ms from now) — present "
+                                "scheduling OFF for the run, stats only\n",
+                        PresentPacing::ClockName(P.clock), P.timebaseBad,
+                        (long long)((int64_t(now) - int64_t(a)) / 1000000));
+            }
+        }
+    }
+    const bool late = targetNs && PresentPacing::LateOnDisplay(a, targetNs, Pace_Policy());
+    P.lateTargets += late;
+    if (targetNs && P.lowLatency)
+        P.lead.NoteShown(late, Pace_Policy());
+    // The gap histogram is CW_VK_PACE_STATS only; the pacing needs just the anchor.
+    // On a domain the host cannot read the units are assumed to be nanoseconds; the
+    // first gaps are printed once so a wrong assumption shows as gaps that are not
+    // multiples of the refresh.
+    static int unitChecks = 0;
+    if (P.stats && P.clock == PresentPacing::Clock::Unknown && P.lastActualNs &&
+        a > P.lastActualNs && P.refreshNs && unitChecks < 4)
+        fprintf(stderr, "[pace] feedback gap %.3f ms = %.2f refreshes (units check: "
+                        "should be near a whole number)\n",
+                double(a - P.lastActualNs) / 1e6,
+                double(a - P.lastActualNs) / double(P.refreshNs)), ++unitChecks;
+    if (P.stats && P.lastActualNs && a > P.lastActualNs && P.refreshNs)
+    {
+        const uint64_t gap = (a - P.lastActualNs + P.refreshNs / 2) / P.refreshNs;
+        ++P.hist[gap == 0 ? 0 : std::min<uint64_t>(gap, 6) - 1];
+        ++P.presented;
+    }
+    if (a > P.lastActualNs)
+        P.lastActualNs = a;
+}
+
+// After each present: drain the display times reported since the last call.
+void Pace_Collect()
+{
+    using B = Renderer::Pace::Backend;
+    auto& P = R->pace;
+    if (P.backend == B::None || !P.swapchainReady)
+        return;
+    if (!Pace_ReadRefresh() && !P.refreshNs)
+        return;
+    if (P.backend == B::DisplayTiming)
+    {
+        VkPastPresentationTimingGOOGLE t[16];
+        uint32_t n = 16;
+        if (P.pastTiming(R->device, R->swap.swapchain, &n, t) < 0)
+            return;
+        for (uint32_t i = 0; P.trace && i < n; ++i)
+        {
+            const auto& e = P.sent[t[i].presentID % 64];
+            if (e.id != t[i].presentID)
+                continue;
+            fprintf(P.trace, "%u %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n", e.id,
+                    (unsigned long long)e.beforeNs, (unsigned long long)e.afterNs,
+                    (unsigned long long)e.targetNs,
+                    (unsigned long long)PresentPacing::ClockToNs(P.clock, t[i].desiredPresentTime),
+                    (unsigned long long)PresentPacing::ClockToNs(P.clock, t[i].actualPresentTime),
+                    (unsigned long long)PresentPacing::ClockNowNs(P.clock),
+                    (unsigned long long)e.waitId,
+                    (unsigned long long)R->pw.doneNs[e.waitId % 64].load(),
+                    (unsigned long long)g_gpuNsOfFrame, (unsigned long long)P.refreshNs);
+        }
+        for (uint32_t i = 0; i < n; ++i)
+            Pace_Observe(PresentPacing::ClockToNs(P.clock, t[i].actualPresentTime),
+                         PresentPacing::ClockToNs(P.clock, t[i].desiredPresentTime));
+    }
+#if defined(VK_EXT_present_timing)
+    else
+    {
+        // In order, complete reports only. VK_INCOMPLETE means more are waiting: one
+        // more round, then the rest next present.
+        for (int round = 0; round < 2; ++round)
+        {
+            VkPresentStageTimeEXT st[16];
+            VkPastPresentationTimingEXT t[16];
+            for (int i = 0; i < 16; ++i)
+            {
+                t[i] = { VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT };
+                t[i].presentStageCount = 1;
+                t[i].pPresentStages = &st[i];
+            }
+            VkPastPresentationTimingInfoEXT info{
+                VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT
+            };
+            info.swapchain = R->swap.swapchain;
+            VkPastPresentationTimingPropertiesEXT props{
+                VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT
+            };
+            props.presentationTimingCount = 16;
+            props.pPresentationTimings = t;
+            const VkResult r = P.pastTimingExt(R->device, &info, &props);
+            if (r != VK_SUCCESS && r != VK_INCOMPLETE)
+                return;
+            P.outstanding -= std::min(P.outstanding, props.presentationTimingCount);
+            if (props.timingPropertiesCounter != P.timingPropsCounter &&
+                P.timingPropsCounter != UINT64_MAX)
+                Pace_ReadRefresh(true);   // the engine says its timing changed: re-read
+            for (uint32_t i = 0; i < props.presentationTimingCount; ++i)
+            {
+                if (!t[i].reportComplete || !t[i].presentStageCount ||
+                    !(st[i].stage & P.stage))
+                    continue;
+                Pace_Observe(PresentPacing::ClockToNs(P.clock, st[i].time),
+                             // A relative present's targetTime is a duration, not a time.
+                             t[i].targetTime && !P.relative
+                                 ? PresentPacing::ClockToNs(P.clock, t[i].targetTime)
+                                 : 0);
+            }
+            if (r != VK_INCOMPLETE)
+                break;
+        }
+    }
+#endif
+    // ONE WINDOW PER FRAME CAP: a window that straddles a cap change mixes two
+    // distributions and reads as bad pacing whatever either was. A change closes the
+    // window early (marked partial) and the next one starts clean; each line names the
+    // cap, the refresh and the cadence it measured.
+    static int windowCapUs = 0;
+    const int capUs = Vd_VblankPeriodUs();
+    const bool capChanged = windowCapUs && capUs != windowCapUs;
+    if (P.stats && (P.presented >= 1200 || (capChanged && P.presented)))
+    {
+        const double k = 100.0 / double(P.presented);
+        const PresentPacing::Policy pol = PresentPacing::Classify(
+            uint64_t(windowCapUs) * 2000, P.refreshNs, P.fractional);
+        const uint64_t shown = R->pw.latencyCount.load(std::memory_order_relaxed);
+        char capText[32];
+        if (windowCapUs > 1000)
+            snprintf(capText, sizeof capText, "cap %.2f fps", 500000.0 / double(windowCapUs));
+        else
+            snprintf(capText, sizeof capText, "cap OFF");
+        fprintf(stderr, "[pace] %s on %.3f Hz (%s%s)%s: %llu presents, gap in "
+                        "refreshes: 1:%.1f%% 2:%.1f%% 3:%.1f%% 4:%.1f%% 5:%.1f%% 6+:%.1f%% | "
+                        "scheduled %llu, rebased %llu, late %llu, catch-ups %llu, "
+                        "pulled in %llu | present to display %.1f ms mean, %.1f max, "
+                        "lead %.1f ms%s\n",
+                capText, P.refreshNs ? 1e9 / double(P.refreshNs) : 0.0,
+                !P.pacing ? "pacing off"
+                : pol.mode == PresentPacing::Mode::Whole ? "whole"
+                : pol.mode == PresentPacing::Mode::Fractional ? "fractional" : "stood down",
+                P.pacing && !P.timebaseOk && !P.relative ? ", timebase unverified"
+                : P.relative ? ", relative" : "",
+                capChanged ? " (partial, cap changed)" : "",
+                (unsigned long long)P.presented, P.hist[0] * k, P.hist[1] * k,
+                P.hist[2] * k, P.hist[3] * k, P.hist[4] * k, P.hist[5] * k,
+                (unsigned long long)P.sched.scheduled, (unsigned long long)P.sched.rebases,
+                (unsigned long long)P.lateTargets, (unsigned long long)P.catchups,
+                (unsigned long long)P.lead.pulls,
+                shown ? double(R->pw.latencySumNs.load(std::memory_order_relaxed)) /
+                            double(shown) / 1e6
+                      : 0.0,
+                double(R->pw.latencyMaxNs.load(std::memory_order_relaxed)) / 1e6,
+                double(P.lead.LeadNs(pol)) / 1e6, P.lowLatency ? "" : " (not used)");
+        R->pw.latencySumNs.store(0, std::memory_order_relaxed);
+        R->pw.latencyMaxNs.store(0, std::memory_order_relaxed);
+        R->pw.latencyCount.store(0, std::memory_order_relaxed);
+        P.lead.pulls = 0;
+        P.sched.scheduled = P.sched.rebases = 0;
+        P.lateTargets = 0;
+        P.catchups = 0;
+        P.presented = 0;
+        for (uint64_t& h : P.hist)
+            h = 0;
+    }
+    windowCapUs = capUs;
+}
+
+// What this present asks of the display: an absolute target on P.clock in ns, a
+// relative one in ns after the previous frame's scanout, or neither ("as soon as
+// possible"). Every stand-down has a reason, logged once per change of cap, refresh or
+// mode.
+struct PaceRequest
+{
+    uint64_t absNs = 0;
+    uint64_t relNs = 0;
+};
+
+PaceRequest Pace_Target()
+{
+    auto& P = R->pace;
+    PaceRequest req;
+    if (!P.pacing || !P.swapchainReady || !P.refreshNs)
+        return req;
+    if (!P.relative && (!P.lastActualNs || !P.timebaseOk))
+        return req;
+    // FIFO only: MAILBOX and IMMEDIATE (VSync off) show frames as they come, and
+    // VK_EXT_present_timing forbids a target on them (VUID-VkPresentTimingsInfoEXT-12235).
+    if (R->swap.mode != VK_PRESENT_MODE_FIFO_KHR)
+        return req;
+    const uint64_t frameNs = uint64_t(Vd_VblankPeriodUs()) * 2000;   // two vblanks
+    const PresentPacing::Policy pol =
+        PresentPacing::Classify(frameNs, P.refreshNs, P.fractional);
+    // The same 0.1% rule as Pace_ReadRefresh: a measured period wobbles.
+    const uint64_t dR = P.refreshNs > P.loggedRefreshNs ? P.refreshNs - P.loggedRefreshNs
+                                                        : P.loggedRefreshNs - P.refreshNs;
+    if (pol.mode != P.loggedMode || frameNs != P.loggedFrameNs ||
+        dR * 1000 > P.refreshNs)
+    {
+        const double ratio = double(frameNs) / double(P.refreshNs);
+        if (pol.mode == PresentPacing::Mode::Whole)
+            fprintf(stderr, "[pace] cap %.2f fps on %.3f Hz: every frame held %u refreshes "
+                            "(%s)\n",
+                    1e9 / double(frameNs), 1e9 / double(P.refreshNs), pol.k,
+                    P.relative ? "relative targets" : "absolute targets");
+        else if (pol.mode == PresentPacing::Mode::Fractional)
+            fprintf(stderr, "[pace] cap %.2f fps on %.3f Hz: FRACTIONAL cadence, %.4f "
+                            "refreshes a frame, holds %u and %u in a fixed rotation (%s)\n",
+                    1e9 / double(frameNs), 1e9 / double(P.refreshNs), ratio,
+                    unsigned(ratio), unsigned(ratio) + 1,
+                    P.relative ? "relative targets" : "absolute targets");
+        else
+        {
+            // OFF is the 1 ms vblank (a 2 ms, 500 fps ceiling that never binds): name it,
+            // rather than print the ceiling or a 0.00 cap next to a non-zero ratio.
+            char cap[32];
+            if (frameNs > 2'000'000)
+                snprintf(cap, sizeof cap, "cap %.2f fps", 1e9 / double(frameNs));
+            else
+                snprintf(cap, sizeof cap, "cap OFF");
+            fprintf(stderr, "[pace] %s on %.3f Hz (%.4f refreshes a frame): "
+                            "pacing stands down — %s\n",
+                    cap, 1e9 / double(P.refreshNs), ratio, pol.reason);
+        }
+        P.loggedMode = pol.mode;
+        P.loggedFrameNs = frameNs;
+        P.loggedRefreshNs = P.refreshNs;
+        P.sched.Reset();
+        P.cadence.Reset();
+        P.lead = {};
+    }
+    if (pol.mode == PresentPacing::Mode::Off)
+        return req;
+    if (P.lowLatency)
+        P.lead.NoteGpu(g_gpuNsOfFrame);
+    if (!P.relative)
+    {
+        req.absNs = P.sched.Next(pol, P.lastActualNs, PresentPacing::ClockNowNs(P.clock),
+                                 P.lowLatency ? &P.lead : nullptr);
+        return req;
+    }
+    // THE RELATIVE FORM'S ONE GUARD. Its targets are durations, so the cadence's average
+    // equals the cap only as exactly as the refresh period is known; a display that
+    // falls behind would let presents queue up to the swapchain's depth (latency, then
+    // a blocked acquire on cw-draw). present_wait says how many presents have not
+    // reached the display: past two, this one goes as soon as possible (one short hold)
+    // and the cadence continues. Counted as catch-ups in CW_VK_PACE_STATS.
+    uint32_t holds = P.cadence.Next(pol);
+    if (R->pw.on)
+    {
+        const uint64_t sent = R->pw.nextId - 1;   // this present's own id
+        const uint64_t done = R->pw.lastDoneId.load(std::memory_order_acquire);
+        // May already belong to a newer id: then the prediction reads late by one frame
+        // for one present, and Pull asks for a whole window of agreement.
+        const uint64_t doneNs = R->pw.lastDoneNs.load(std::memory_order_relaxed);
+        auto& mine = P.holds[sent % 16];
+        mine = { sent, 1, false };
+        if (done && sent > done + 2)
+        {
+            ++P.catchups;
+            return req;
+        }
+        if (P.lowLatency && done && doneNs)
+        {
+            // Was the newest shown present late? Only one whose predecessor was checked
+            // too, and that had the slack to be on time: a frame the CPU sent late says
+            // nothing about the margin.
+            const auto& d = P.holds[done % 16];
+            if (done != P.judgedId)
+            {
+                if (done == P.judgedId + 1 && d.id == done && d.expected)
+                    P.lead.NoteShown(doneNs > P.judgedNs + d.holds * P.refreshNs +
+                                                  P.refreshNs / 2,
+                                     pol);
+                P.judgedId = done;
+                P.judgedNs = doneNs;
+            }
+            // When this one will show: the newest display time plus every hold since.
+            uint64_t showNs = doneNs + holds * P.refreshNs;
+            for (uint64_t id = done + 1; id < sent; ++id)
+                showNs += (P.holds[id % 16].id == id ? P.holds[id % 16].holds : 1) *
+                          P.refreshNs;
+            const int64_t slack = int64_t(showNs) -
+                                  int64_t(SteadyNs(std::chrono::steady_clock::now())) -
+                                  int64_t(P.lead.LeadNs(pol));
+            mine.expected = slack >= 0;
+            if (slack < 0 && P.lead.sincePull != UINT32_MAX)
+                P.lead.NotePush();
+            if (P.lead.Pull(slack, pol) && holds >= 2)
+            {
+                --holds;
+                P.lead.sincePull = 0;
+                ++P.lead.pulls;
+            }
+        }
+        mine.holds = holds;
+    }
+    req.relNs = uint64_t(holds) * P.refreshNs - P.refreshNs / 2;
+    ++P.sched.scheduled;
+    return req;
+}
+
 bool CreateDevice()
 {
     VkApplicationInfo app{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
@@ -7624,6 +8602,26 @@ bool CreateDevice()
         fprintf(stderr, "[vk] swapchain: SDL named no instance extensions — "
                         "presenting through the readback path instead.\n");
         R->wantSwapchain = false;
+    }
+    // VK_KHR_get_surface_capabilities2, where the loader has it: the only way to ask a
+    // surface whether it supports VK_EXT_present_timing (Pace_ChooseBackend). Inserted
+    // FIRST for the reason the portability extension below is: the validation fallbacks
+    // pop_back() what they added. Without it the present-timing backend stands down and
+    // says so; nothing else uses it.
+    if (R->wantSwapchain)
+    {
+        uint32_t n = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> have(n);
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, have.data());
+        for (const VkExtensionProperties& e : have)
+            if (!strcmp(e.extensionName, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME))
+            {
+                instExts.insert(instExts.begin(),
+                                VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+                R->pace.surfaceCaps2 = true;
+                break;
+            }
     }
 #if defined(__APPLE__)
     // MoltenVK is a PORTABILITY driver: the loader hides it from vkEnumeratePhysicalDevices
@@ -8059,16 +9057,89 @@ bool CreateDevice()
                             "robustBufferAccess — running WITHOUT it\n");
     }
 
+    // VK_KHR_present_id + VK_KHR_present_wait (see Renderer::PresentWait). Both the
+    // extensions and their features must be present; either missing leaves it off.
+    VkPhysicalDevicePresentIdFeaturesKHR pidFeat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR
+    };
+    VkPhysicalDevicePresentWaitFeaturesKHR pwFeat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR
+    };
+    if (R->wantSwapchain && !EnvOn("CW_VK_NO_PRESENT_WAIT") &&
+        caps.HasExt(VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
+        caps.HasExt(VK_KHR_PRESENT_WAIT_EXTENSION_NAME))
+    {
+        VkPhysicalDevicePresentIdFeaturesKHR qid{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR
+        };
+        VkPhysicalDevicePresentWaitFeaturesKHR qw{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR
+        };
+        qid.pNext = &qw;
+        VkPhysicalDeviceFeatures2 have{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+        have.pNext = &qid;
+        vkGetPhysicalDeviceFeatures2(R->physical, &have);
+        R->pw.on = qid.presentId && qw.presentWait;
+    }
+    if (R->pw.on)
+    {
+        pidFeat.presentId = VK_TRUE;
+        pwFeat.presentWait = VK_TRUE;
+        pwFeat.pNext = v13.pNext;
+        pidFeat.pNext = &pwFeat;
+        v13.pNext = &pidFeat;
+    }
+    else
+        fprintf(stderr, "[pacing] present_wait %s: the F6 graph will plot present-call "
+                        "intervals (CPU), not display times\n",
+                EnvOn("CW_VK_NO_PRESENT_WAIT") ? "off (CW_VK_NO_PRESENT_WAIT)"
+                                               : "unavailable on this device");
+
+    // Pick a dedicated transfer queue family for texture uploads when one exists and
+    // timeline semaphores are available. Deliberately a NON-graphics family: a separate
+    // queue on the same family would still serialize against the frame submit. On
+    // MoltenVK there is only the graphics family, so this stays off.
+    //
+    // OPT-IN HERE (CW_VK_COPY_QUEUE=1); Case Zero has it on. A texture refreshed in place
+    // is copied into an image that an earlier frame may still be sampling. On one queue the
+    // copy's barrier orders the two; on a second queue nothing does. It has not been run on
+    // a device with a transfer family in either port.
+    R->copyFamily = UINT32_MAX;
+    if (EnvOn("CW_VK_COPY_QUEUE") && v12.timelineSemaphore)
+    {
+        for (uint32_t i = 0; i < qcount; ++i)
+        {
+            if (i == R->queueFamily || families[i].queueCount == 0)
+                continue;
+            if ((families[i].queueFlags & VK_QUEUE_TRANSFER_BIT) &&
+                !(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+            {
+                R->copyFamily = i;
+                break;
+            }
+        }
+    }
+
     const float prio = 1.0f;
-    VkDeviceQueueCreateInfo qi{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
-    qi.queueFamilyIndex = R->queueFamily;
-    qi.queueCount = 1;
-    qi.pQueuePriorities = &prio;
+    VkDeviceQueueCreateInfo qis[2]{};
+    qis[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qis[0].queueFamilyIndex = R->queueFamily;
+    qis[0].queueCount = 1;
+    qis[0].pQueuePriorities = &prio;
+    uint32_t queueCreateCount = 1;
+    if (R->copyFamily != UINT32_MAX)
+    {
+        qis[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qis[1].queueFamilyIndex = R->copyFamily;
+        qis[1].queueCount = 1;
+        qis[1].pQueuePriorities = &prio;
+        queueCreateCount = 2;
+    }
 
     VkDeviceCreateInfo dci{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.pNext = &f2;
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qi;
+    dci.queueCreateInfoCount = queueCreateCount;
+    dci.pQueueCreateInfos = qis;
     std::vector<const char*> devExts;
     if (R->wantSwapchain)
         devExts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
@@ -8076,6 +9147,141 @@ bool CreateDevice()
     // The spec REQUIRES enabling VK_KHR_portability_subset on a device that advertises it.
     devExts.push_back("VK_KHR_portability_subset");
 #endif
+    // PRESENT PACING AND ITS STATS, on every platform (Renderer::Pace). The backend is
+    // chosen here because both are device extensions; CW_VK_PRESENT_PACING=0 is the
+    // control (the timing requests still go out, with no target, so CW_VK_PACE_STATS=1
+    // reads the same feedback in both arms).
+    R->pace.stats = EnvOn("CW_VK_PACE_STATS");
+    if (const char* t = Env("CW_VK_PACE_TRACE"))
+        if ((R->pace.trace = fopen(t, "w")))
+            setvbuf(R->pace.trace, nullptr, _IOLBF, 1 << 12),   // whole lines survive a quit
+                fprintf(R->pace.trace, "id before_ns after_ns target_ns desired_ns actual_ns "
+                                   "seen_ns wait_id wait_done_ns gpu_ns refresh_ns\n");
+    // =0 is the control for the short lead (present_pacing.h, LOW LATENCY).
+    if (const char* l = Env("CW_VK_PACE_LOW_LATENCY"))
+        R->pace.lowLatency = atoi(l) != 0;
+    {
+        const char* e = Env("CW_VK_PRESENT_PACING");
+        R->pace.pacing = !(e && atoi(e) == 0);
+        const char* f = Env("CW_VK_PACE_FRACTIONAL");
+        R->pace.fractional = !(f && atoi(f) == 0);
+    }
+#if defined(VK_EXT_present_timing)
+    VkPhysicalDevicePresentTimingFeaturesEXT ptFeat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT
+    };
+#endif
+    if (R->wantSwapchain && (R->pace.stats || R->pace.pacing))
+    {
+        using B = Renderer::Pace::Backend;
+        std::string why;   // each backend's reason for standing down, for the log
+#if defined(VK_EXT_present_timing)
+        const char* calibrated = caps.HasExt("VK_KHR_calibrated_timestamps")
+                                     ? "VK_KHR_calibrated_timestamps"
+                                 : caps.HasExt("VK_EXT_calibrated_timestamps")
+                                     ? "VK_EXT_calibrated_timestamps"
+                                     : nullptr;
+        if (!caps.HasExt(VK_EXT_PRESENT_TIMING_EXTENSION_NAME))
+            why += "no VK_EXT_present_timing";
+        else if (!caps.HasExt(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) || !calibrated)
+            why += "VK_EXT_present_timing without its dependencies (present_id2, "
+                   "calibrated_timestamps)";
+        else if (!R->pace.surfaceCaps2)
+            why += "VK_EXT_present_timing, but the instance lacks "
+                   "VK_KHR_get_surface_capabilities2 to ask the surface";
+        else
+        {
+            VkPhysicalDevicePresentTimingFeaturesEXT q{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT
+            };
+            VkPhysicalDeviceFeatures2 have{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+            have.pNext = &q;
+            vkGetPhysicalDeviceFeatures2(R->physical, &have);
+            VkPresentTimingSurfaceCapabilitiesEXT sc{
+                VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT
+            };
+            VkSurfaceCapabilities2KHR sc2{ VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR };
+            sc2.pNext = &sc;
+            VkPhysicalDeviceSurfaceInfo2KHR si{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR
+            };
+            si.surface = R->swap.surface;
+            auto getCaps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
+                vkGetInstanceProcAddr(R->instance,
+                                      "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
+            const bool capsOk =
+                getCaps2 && getCaps2(R->physical, &si, &sc2) == VK_SUCCESS;
+            // The stage whose time is the display time: first pixel out (scanout
+            // start) where offered, else first pixel visible. Without either the
+            // feedback cannot anchor the refresh grid.
+            const VkPresentStageFlagsEXT stage =
+                (sc.presentStageQueries & VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT)
+                    ? VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT
+                : (sc.presentStageQueries & VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT)
+                    ? VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT
+                    : 0;
+            fprintf(stderr, "[pace] VK_EXT_present_timing: features presentTiming=%u "
+                            "absolute=%u relative=%u; this surface: supported=%u "
+                            "absolute=%u relative=%u, stage queries 0x%x%s\n",
+                    q.presentTiming, q.presentAtAbsoluteTime, q.presentAtRelativeTime,
+                    sc.presentTimingSupported, sc.presentAtAbsoluteTimeSupported,
+                    sc.presentAtRelativeTimeSupported, sc.presentStageQueries,
+                    capsOk ? "" : " (surface query FAILED)");
+            if (!capsOk || !q.presentTiming || !sc.presentTimingSupported || !stage)
+                why += "VK_EXT_present_timing not usable on this surface (no timing "
+                       "feedback at a display stage)";
+            else
+            {
+                R->pace.backend = B::PresentTiming;
+                R->pace.stage = stage;
+                R->pace.absoluteOk =
+                    q.presentAtAbsoluteTime && sc.presentAtAbsoluteTimeSupported;
+                R->pace.relativeOk =
+                    q.presentAtRelativeTime && sc.presentAtRelativeTimeSupported;
+                // Scheduling needs absolute or relative targets; with neither the
+                // backend still gives stats, and Pace_Target stands down.
+                if (!R->pace.absoluteOk && !R->pace.relativeOk && R->pace.pacing)
+                    R->pace.pacing = false,
+                    why += "VK_EXT_present_timing takes no target times on this surface "
+                           "(stats only)";
+                ptFeat.presentTiming = VK_TRUE;
+                ptFeat.presentAtAbsoluteTime = R->pace.absoluteOk;
+                ptFeat.presentAtRelativeTime = R->pace.relativeOk;
+                ptFeat.pNext = v13.pNext;
+                v13.pNext = &ptFeat;
+                devExts.push_back(VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
+                devExts.push_back(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
+                devExts.push_back(calibrated);
+            }
+        }
+#else
+        why += "built against Vulkan headers without VK_EXT_present_timing";
+#endif
+        if (R->pace.backend == B::None)
+        {
+            if (caps.HasExt(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME))
+            {
+                R->pace.backend = B::DisplayTiming;
+                devExts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+            }
+            else
+                why += "; no VK_GOOGLE_display_timing";
+        }
+        if (R->pace.backend == B::None)
+            fprintf(stderr, "[pace] present pacing and display-timing stats UNAVAILABLE on "
+                            "this device (%s). Frames are shown by FIFO alone; a cap that "
+                            "does not divide the refresh rate judders by construction\n",
+                    why.c_str());
+        else if (!why.empty() && R->pace.backend == B::DisplayTiming)
+            fprintf(stderr, "[pace] using VK_GOOGLE_display_timing (%s)\n", why.c_str());
+        else if (!why.empty())
+            fprintf(stderr, "[pace] %s\n", why.c_str());
+    }
+    if (R->pw.on)
+    {
+        devExts.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+        devExts.push_back(VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+    }
     if (R->rtEnabled)
     {
         devExts.push_back("VK_KHR_acceleration_structure");
@@ -8086,9 +9292,59 @@ bool CreateDevice()
     dci.ppEnabledExtensionNames = devExts.empty() ? nullptr : devExts.data();
     VK_CHECK(vkCreateDevice(R->physical, &dci, nullptr, &R->device), "vkCreateDevice");
     vkGetDeviceQueue(R->device, R->queueFamily, 0, &R->queue);
+    if (R->copyFamily != UINT32_MAX)
+    {
+        vkGetDeviceQueue(R->device, R->copyFamily, 0, &R->copyQueue);
+        VkSemaphoreTypeCreateInfo st{ VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
+        st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        st.initialValue = 0;
+        VkSemaphoreCreateInfo sc{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        sc.pNext = &st;
+        VkCommandPoolCreateInfo cpci{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+        cpci.queueFamilyIndex = R->copyFamily;
+        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        if (vkCreateSemaphore(R->device, &sc, nullptr, &R->texCopyTimeline) == VK_SUCCESS &&
+            vkCreateCommandPool(R->device, &cpci, nullptr, &R->texCopyPool) == VK_SUCCESS)
+            R->copyQueueOn = true;
+        else
+        {
+            if (R->texCopyTimeline)
+            {
+                vkDestroySemaphore(R->device, R->texCopyTimeline, nullptr);
+                R->texCopyTimeline = VK_NULL_HANDLE;
+            }
+            if (R->texCopyPool)
+            {
+                vkDestroyCommandPool(R->device, R->texCopyPool, nullptr);
+                R->texCopyPool = VK_NULL_HANDLE;
+            }
+            R->copyFamily = UINT32_MAX;
+        }
+    }
+    if (R->copyQueueOn)
+        fprintf(stderr,
+                "[texcopy] dedicated transfer queue ON (family %u) — texture copies "
+                "overlap the graphics queue\n",
+                R->copyFamily);
+    else
+        fprintf(stderr,
+                "[texcopy] dedicated transfer queue OFF (%s) — upload copies stay on "
+                "the frame queue\n",
+                EnvOn("CW_VK_COPY_QUEUE") ? "no non-graphics transfer family"
+                                          : "the default; CW_VK_COPY_QUEUE=1 turns it on");
     // PART 81 §1.1 — resolve the device command table before anything can record. Fatal
     // on any null; prints which arm it is.
     ResolveDeviceCommands(R->device, R->instance);
+    if (R->pw.on)
+    {
+        R->pw.wait = reinterpret_cast<PFN_vkWaitForPresentKHR>(
+            vkGetDeviceProcAddr(R->device, "vkWaitForPresentKHR"));
+        R->pw.on = R->pw.wait != nullptr;
+        fprintf(stderr, "[pacing] present_wait %s: the F6 graph plots display times "
+                        "(CW_VK_NO_PRESENT_WAIT=1 is the control)\n",
+                R->pw.on ? "ON" : "did not resolve, OFF");
+    }
+    Pace_ResolveEntryPoints();
     if (R->rtEnabled)
     {
         // The five entry points stage 2 uses, plus the scratch alignment the BLAS
@@ -8264,12 +9520,18 @@ bool CreateDevice()
     // That keeps the two arms one binary and keeps `CW_VK_FRAMES_IN_FLIGHT=1` byte-for-
     // byte the old renderer: slot 0 only, submitted and immediately waited on.
     VkCommandBufferAllocateInfo cbi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
-    cbi.commandPool = R->cmdPool;
     cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbi.commandBufferCount = 1;
     VkFenceCreateInfo fi{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     for (uint32_t i = 0; i < kMaxFramesInFlight; ++i)
     {
+        // Each slot's buffer from a pool of its own (CbReset_Post says why).
+        if (CbReset_SharedPool())
+            R->framePool[i] = R->cmdPool;
+        else
+            VK_CHECK(vkCreateCommandPool(R->device, &pci, nullptr, &R->framePool[i]),
+                     "vkCreateCommandPool (frame slot)");
+        cbi.commandPool = R->framePool[i];
         VK_CHECK(vkAllocateCommandBuffers(R->device, &cbi, &R->frames[i].cmd),
                  "vkAllocateCommandBuffers");
         VK_CHECK(vkCreateFence(R->device, &fi, nullptr, &R->frames[i].fence),
@@ -8577,8 +9839,9 @@ void SavePipelineKeys()
     const uint32_t hdr[3] = { kPrewarmMagic, kPrewarmVersion,
                               uint32_t(R->pipelines.size()) };
     fwrite(hdr, sizeof hdr, 1, f);
-    for (const auto& kv : R->pipelines)
-        fwrite(&kv.first, sizeof(PipelineKey), 1, f);
+    R->pipelines.ForEach([&](const PipelineKey& key, VkPipeline) {
+        fwrite(&key, sizeof(PipelineKey), 1, f);
+    });
     fclose(f);
     static size_t lastAnnounced = 0;
     // Announce the first save and then only every 128, or a periodic save spams the log.
@@ -9256,6 +10519,7 @@ VkDeviceSize g_stagingCursor = 0;
 uint64_t g_texBatchFlushes = 0, g_texBatchJobs = 0, g_texBatchMaxJobs = 0,
          g_texBatchFullFlushes = 0;
 void FlushTextureUploads();
+void TexStage_WaitAll();
 
 // ===================================================================================
 // PART 79 ITEM 1 — THE FLUSH NO LONGER WAITS
@@ -9391,6 +10655,10 @@ VkDeviceSize StagingUsableBytes()
 // `RunImmediate` path verbatim.
 void FlushTextureUploads()
 {
+    // Any staging memcpy tasks for this batch must be in memory before the copy command
+    // buffer reads R->staging. Off cw-draw when possible (worker pool), waited here so the
+    // existing ordering argument is unchanged.
+    TexStage_WaitAll();
     if (g_texBatch.empty())
         return;
     ++g_texBatchFlushes;
@@ -9448,11 +10716,29 @@ void FlushTextureUploads()
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cur.cb;
     vkResetFences(R->device, 1, &cur.fence);
-    // Submitted on R->queue, which is the queue the frame's own command buffer goes on and
-    // the queue every other upload goes on. Submission order on one queue is what the
-    // ordering argument in the TexUploadJob comment rests on, and nothing here changes it:
-    // this submit still happens strictly before the frame's.
-    vkQueueSubmit(R->queue, 1, &si, cur.fence);
+    if (R->copyQueueOn)
+    {
+        // Dedicated transfer queue: the copy executes off the graphics queue; the frame
+        // submit waits on the timeline value through SubmitFrame below. Signal the
+        // timeline on this submit and keep the slot fence for ring reuse.
+        const uint64_t signalValue = ++R->texCopyValue;
+        VkTimelineSemaphoreSubmitInfo tsi{
+            VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+        tsi.signalSemaphoreValueCount = 1;
+        tsi.pSignalSemaphoreValues = &signalValue;
+        si.pNext = &tsi;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &R->texCopyTimeline;
+        vkQueueSubmit(R->copyQueue, 1, &si, cur.fence);
+    }
+    else
+    {
+        // Submitted on R->queue, which is the queue the frame's own command buffer goes
+        // on and the queue every other upload goes on. Submission order on one queue is
+        // what the ordering argument in the TexUploadJob comment rests on, and nothing
+        // here changes it: this submit still happens strictly before the frame's.
+        vkQueueSubmit(R->queue, 1, &si, cur.fence);
+    }
     cur.inFlight = true;
     g_texBatch.clear();
 
@@ -9888,9 +11174,9 @@ uint32_t ReclaimTextureSlot(bool isCube)
         uint64_t bestKey = 0;
         for (uint32_t i = 0; t.mask && i <= t.mask; ++i)
         {
-            if (t.gens[i] != t.gen)            // live entries only (== gen, no tomb bit)
+            if (t.slots[i].gen != t.gen)       // live entries only (== gen, no tomb bit)
                 continue;
-            TextureEntry& e = t.vals[i];
+            TextureEntry& e = t.slots[i].val;
             if ((e.layers == 6) != isCube || e.slot == 0)
                 continue;
             if (e.lastUsedFrame > safeBefore)  // still possibly referenced in flight
@@ -9905,7 +11191,7 @@ uint32_t ReclaimTextureSlot(bool isCube)
         }
         if (bestIdx == UINT32_MAX)
             return UINT32_MAX;
-        RetireImage(t.vals[bestIdx].image);
+        RetireImage(t.slots[bestIdx].val.image);
         t.Erase(bestKey);
         TexGenBump();   // a recycled slot must not be served from the memo
     }
@@ -10290,7 +11576,7 @@ inline uint64_t TexMemoKey(const uint32_t* regs, uint32_t constIdx, uint32_t sha
     return key;
 }
 
-struct TexSlotMemo
+struct TexSlotMemoEntry
 {
     uint32_t regs[6] = {};
     uint32_t dim = 0xFFFFFFFFu;
@@ -10298,11 +11584,1478 @@ struct TexSlotMemo
     uint32_t slot = 0;
     TextureEntry* entry = nullptr; // non-null only when the answer came from the table
 };
+
+// TWO WAYS PER SLOT, not one: a sampler slot is reused by every material and shader
+// that binds it, so two textures alternating in the same slot (a UI pass and a world
+// pass, two materials on adjacent draws) missed a one-entry memo on every single fetch
+// and paid the snapshot lookup and texture-cache probe again. `last` names the entry
+// that answered most recently, so the common case still compares one; a hit in the
+// other entry promotes it, and a miss replaces the other one. CW_VK_TEXMEMO_1WAY=1
+// restores the single-entry memo as the same-binary control arm.
+struct TexSlotMemo
+{
+    TexSlotMemoEntry e[2];
+    uint8_t last = 0;
+};
 TexSlotMemo g_texMemo[32];
 uint64_t g_texMemoHits = 0, g_texMemoMiss = 0, g_texMemoDisagree = 0;
 
+
+// Formats a resolve can never produce: the block-compressed families. Used to keep a
+// texture uploaded into a former resolve destination from being served the snapshot.
+static bool IsBlockCompressedFetch(uint32_t fmt)
+{
+    switch (fmt)
+    {
+        case xenos::kFmt_DXT1:
+        case xenos::kFmt_DXT2_3:
+        case xenos::kFmt_DXT4_5:
+        case xenos::kFmt_DXN:
+        case xenos::kFmt_DXT1_AS_16_16_16_16:
+        case xenos::kFmt_DXT2_3_AS_16_16_16_16:
+        case xenos::kFmt_DXT4_5_AS_16_16_16_16:
+        case xenos::kFmt_DXT3A:
+        case xenos::kFmt_DXT5A:
+        case xenos::kFmt_CTX1:
+        case xenos::kFmt_DXT3A_AS_1_1_1_1:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// CW_VK_SNAPSHOT_ANY_FORMAT=1 — serve a resolve snapshot to a fetch of any format again,
+// the older renderer. The control arm for the block-compressed refusal below.
+static bool SnapshotAnyFormat()
+{
+    static const bool on = EnvOn("CW_VK_SNAPSHOT_ANY_FORMAT");
+    return on;
+}
+
+// ===================================================================================
+// ASYNC TEXTURE DECODE — texture first-sight decode off cw-draw (see the block
+// comment at TexUploadWork). CW_VK_NO_TEX_WORKERS=1 is the synchronous control arm.
+// ===================================================================================
+struct TexUploadWork
+{
+    xenos::TextureFetch t{};
+    uint64_t key = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t bytesPerUnit = 0, blockDim = 1;
+    uint32_t unitW = 0, unitH = 0, pitchUnits = 0, srcRows = 0, srcPitchUnits = 0;
+    uint64_t faceBytes = 0, faceSrcStride = 0, srcBytes = 0;
+    uint32_t layers = 1, va = 0, shaderDim = 1;
+    uint64_t faceDstBytes = 0;
+    uint8_t* base = nullptr;
+    const uint8_t* srcBase = nullptr;
+    const uint8_t* mipBase = nullptr;
+    uint64_t mipLimit = 0;
+    std::vector<uint8_t> baseCopy;
+    std::vector<uint8_t> mipCopy;
+    std::vector<uint8_t> pixels;
+    std::vector<VkBufferImageCopy> copies;
+    uint32_t levelCount = 1;
+    bool decodeFailed = false;
+    bool createImageOnWorker = false;
+    bool imageFailed = false;
+    Image image;
+    uint64_t guard = 0;
+    uint64_t decAllocNs = 0, decBaseNs = 0, decMipNs = 0, decMipChkNs = 0,
+             decGuardNs = 0, decImageNs = 0, decCoreNs = 0;
+    uint64_t decBaseUnits = 0;
+    size_t mgEmptyWas = 0;
+    uint64_t mgChecked = 0, mgDisagree = 0;
+    std::vector<const char*> counts;
+    bool hasSkipped = false;
+    uint64_t skippedUnits = 0;
+    bool mipRejected = false;
+    uint32_t mipRejLevel = 0;
+    double mipRejCur = 0.0, mipRejPrev = 0.0;
+    uint64_t mipRejChainOff = 0;
+    bool preallocated = false;
+    uint32_t slot = 0;
+    bool slotFromCounter = false;
+    void addCount(const char* lit) { counts.push_back(lit); }
+};
+
+struct TexDecodeJob
+{
+    TexUploadWork w;
+};
+
+struct TexWorkTask
+{
+    TexUploadWork* w = nullptr;
+    VkDeviceSize stagingAt = 0;
+    bool copy = false;          // false = decode, true = staging memcpy
+};
+struct TexDecodeState
+{
+    std::mutex queueMx;
+    std::deque<TexWorkTask> queue;
+    std::mutex doneMx;
+    std::condition_variable doneCv;
+    std::vector<std::unique_ptr<TexDecodeJob>> frameJobs;
+    std::unordered_map<uint64_t, uint32_t> pendingSlots;
+    std::atomic<size_t> jobsTotal{ 0 };
+    std::atomic<size_t> jobsDone{ 0 };
+    std::atomic<size_t> copyTotal{ 0 };
+    std::atomic<size_t> copyDone{ 0 };
+};
+TexDecodeState& TD()
+{
+    static TexDecodeState* s = new TexDecodeState();
+    return *s;
+}
+
+bool TexDecode_Pending()
+{
+    TexDecodeState& s = TD();
+    std::lock_guard<std::mutex> lk(s.queueMx);
+    return !s.queue.empty();
+}
+
+// 0 = off (the control arm), or the environment forbids an async decode whose verifier
+// writes shared globals. The pool must exist and have started its workers.
+bool TexAsyncUsable()
+{
+    static const bool on = [] {
+        if (EnvOn("CW_VK_NO_TEX_WORKERS"))
+            return false;
+        if (EnvOn("CW_VK_NO_SUBMIT"))
+            return false;
+        if (EnvOn("CW_VK_VERIFY_MIP_GUARD") || EnvOn("CW_VK_VERIFY_MIP_GUARD_POISON"))
+            return false;
+        return true;
+    }();
+    static bool logged = false;
+    if (!logged)
+    {
+        logged = true;
+        if (!on)
+            fprintf(stderr, "[texasync] OFF (CW_VK_NO_TEX_WORKERS or a sync-only arm) — "
+                            "texture decode stays on cw-draw\n");
+        else
+            fprintf(stderr, "[texasync] ON — first-sight texture decode runs on the "
+                            "guard-pool workers and finalizes before frame submit "
+                            "(CW_VK_NO_TEX_WORKERS=1 is the control)\n");
+    }
+    return on && g_gp && g_gp->started && GuardPoolWorkers() > 0;
+}
+
+// Upper bound on the byte span the mip chain reader can touch, from mipAddress. The core
+// checks every level against mipLimit before reading, exactly as the synchronous path
+// checked GuestRangeOk per level; copying the whole bound keeps the worker away from
+// guest memory that the guest thread might be rewriting.
+uint64_t MipSourceUpperBound(const xenos::TextureFetch& t, uint32_t blockDim,
+                             uint32_t bytesPerUnit)
+{
+    uint64_t total = 0;
+    for (uint32_t level = 1; level <= t.mipMax && level < 16; ++level)
+    {
+        const uint32_t lw = std::max(1u, t.width >> level);
+        const uint32_t lh = std::max(1u, t.height >> level);
+        const uint32_t luW = (lw + blockDim - 1) / blockDim;
+        const uint32_t luH = (lh + blockDim - 1) / blockDim;
+        const uint32_t lPitch = t.tiled ? ((luW + 31) & ~31u) : luW;
+        const uint32_t lRows = t.tiled ? ((luH + 31) & ~31u) : luH;
+        total += uint64_t(lPitch) * lRows * bytesPerUnit;
+    }
+    return total;
+}
+
+uint32_t AllocateTextureSlot(bool isCube, bool& slotFromCounter)
+{
+    uint32_t& nextSlot = isCube ? R->nextCubeSlot : R->nextTextureSlot;
+    std::vector<uint32_t>& freeSlots = isCube ? R->freeCubeSlots : R->freeTextureSlots;
+    slotFromCounter = false;
+    if (nextSlot < g_maxDescriptors)
+    {
+        slotFromCounter = true;
+        return nextSlot++;
+    }
+    if (!freeSlots.empty())
+    {
+        const uint32_t slot = freeSlots.back();
+        freeSlots.pop_back();
+        Count(isCube ? "texture: CUBE slot reused from the failed-build free list"
+                     : "texture: slot reused from the failed-build free list");
+        return slot;
+    }
+    const uint32_t slot = g_texLruOff ? UINT32_MAX : ReclaimTextureSlot(isCube);
+    if (slot == UINT32_MAX)
+    {
+        Count(isCube ? "texture: CUBE bindless heap full" : "texture: bindless heap full");
+        return UINT32_MAX;
+    }
+    Count(isCube ? "texture: CUBE slot recycled (LRU)" : "texture: slot recycled (LRU)");
+    return slot;
+}
+
+void ReleaseTextureSlot(bool isCube, uint32_t slot, bool slotFromCounter)
+{
+    if (slotFromCounter)
+    {
+        uint32_t& nextSlot = isCube ? R->nextCubeSlot : R->nextTextureSlot;
+        --nextSlot;
+    }
+    else
+        (isCube ? R->freeCubeSlots : R->freeTextureSlots).push_back(slot);
+}
+
+void BindDummyTextureSlot(bool isCube, uint32_t shaderDim, uint32_t slot)
+{
+    VkImageView view = isCube ? R->dummyCube.view
+                      : shaderDim == 0 ? R->dummy1D.view
+                      : shaderDim == 2 ? R->dummy3D.view
+                                       : R->dummy2D.view;
+    VkDescriptorImageInfo ii{};
+    ii.imageView = view;
+    ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    w.dstSet = R->sets[isCube ? 2 : 0];
+    w.dstBinding = 0;
+    w.dstArrayElement = slot;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(R->device, 1, &w, 0, nullptr);
+}
+
+void DecodeTextureCore(TexUploadWork& w)
+{
+    const xenos::TextureFetch& t = w.t;
+    auto& pixels = w.pixels;
+    auto& copies = w.copies;
+    uint32_t& levelCount = w.levelCount;
+    const uint32_t bytesPerUnit = w.bytesPerUnit;
+    const uint32_t blockDim = w.blockDim;
+    const uint32_t unitW = w.unitW, unitH = w.unitH;
+    const uint32_t pitchUnits = w.pitchUnits, srcRows = w.srcRows;
+    const uint32_t srcPitchUnits = w.srcPitchUnits;
+    const uint64_t faceBytes = w.faceBytes;
+    const uint64_t faceSrcStride = w.faceSrcStride;
+    const uint64_t srcBytes = w.srcBytes;
+    const uint32_t layers = w.layers;
+    (void)srcRows;
+    (void)srcPitchUnits;
+    // The decode proper: everything from the target allocation through the base untile,
+    // the mip chain and the source guard. All counters/timings go into the work item (the
+    // worker is not allowed to write the renderer's global ledgers); the caller flushes
+    // them on cw-draw in FinishDecodedTexture.
+
+    // Untile (or copy) into a tightly packed staging image, swapping endianness as the
+    // fetch constant asks. The destination is `unitW` wide because that is what the
+    // Vulkan image is; the source is read at its own pitch.
+    const uint64_t faceDstBytes = uint64_t(unitW) * unitH * bytesPerUnit;
+    const uint64_t dstBytes = faceDstBytes * layers;
+    // TIMED SEPARATELY (part 77). `std::vector<uint8_t> pixels(n)` value-initialises, i.e.
+    // it allocates AND writes zero over the whole destination, which is then completely
+    // overwritten by the untile below on every unit that is not skipped. On a 512x512 DXT1
+    // that is 128 KB of stores nobody reads. Whether that matters is a measurement, not an
+    // argument — hence the clock rather than a rewrite.
+    const uint64_t decAllocT0 = CycNow();
+    pixels.assign(size_t(dstBytes), uint8_t(0));
+    w.decAllocNs += CycNow() - decAllocT0;
+
+    // A SMALL PACKED TEXTURE'S BASE IS NOT AT THE TILE ORIGIN (part 59, the R6
+    // gas-sign trace). When packed_mips is set and the shorter dimension is <= 16,
+    // level 0 itself sits at a packed offset inside the shared tile — see
+    // PackedLevelOffset above for the rule, its provenance and its verification.
+    // CW_VK_NO_PACKED_SMALL=1 is the same-binary control arm for the whole feature
+    // (this offset AND the mipAddr=0 chain below).
+    static const bool noPackedSmall = EnvOn("CW_VK_NO_PACKED_SMALL");
+    uint32_t base0X = 0, base0Y = 0;
+    const bool smallPacked =
+        !noPackedSmall && t.packedMips && t.tiled && layers == 1 &&
+        PackedLevelOffset(t.width, t.height, blockDim, 0, base0X, base0Y);
+    if (smallPacked)
+        w.addCount("texture: small-packed BASE read at its tile offset");
+
+    // The whole untile below is written for one face. Six faces is that loop six times
+    // over, with both cursors advanced by their own stride — so the loop was lifted out
+    // rather than the body being duplicated, and a 2D texture takes exactly the path it
+    // always did with `face` fixed at 0.
+    const uint64_t decBaseT0 = CycNow();
+    w.decBaseUnits += uint64_t(unitW) * unitH * layers;
+    for (uint32_t face = 0; face < layers; face++)
+    {
+    const uint8_t* src = w.srcBase + face * faceSrcStride;
+    uint8_t* dstFace = pixels.data() + face * faceDstBytes;
+
+    if (t.tiled)
+    {
+        uint32_t log2bpu = 0;
+        while ((1u << log2bpu) < bytesPerUnit)
+            ++log2bpu;
+        if ((1u << log2bpu) != bytesPerUnit)
+        {
+            // The swizzle is defined in terms of a power-of-two unit size. A format
+            // that is not one cannot be untiled by this routine, and pretending
+            // otherwise would scramble it silently.
+            w.addCount("texture: tiled with a non-power-of-two unit, skipped");
+            w.decodeFailed = true;
+            return;
+        }
+        // THE OUT-OF-FOOTPRINT SKIP IS COUNTED, because a skipped unit is not a
+        // no-op: `pixels` is zero-initialised, so the unit stays ZERO, and an all-zero
+        // DXT1 block decodes to OPAQUE BLACK. The symptom is therefore black rectangles
+        // scattered through an otherwise correct texture — the tiled swizzle interleaves,
+        // so the units that fall outside are not a truncated bottom edge but a pattern
+        // of blocks — and the operator sees it as "the Still Creek sign has smears on
+        // it" while every counter in the renderer reads healthy. It was a bare
+        // `continue` for the whole of phase 5 (gotcha 171: a counter behind an early
+        // return counts the times the early return did not happen).
+        uint64_t skipped = 0;
+        for (uint32_t y = 0; y < unitH; y++)
+            for (uint32_t x = 0; x < unitW; x++)
+            {
+                // base0X/base0Y shift a small-packed texture's level 0 to its packed
+                // position inside the shared tile; both are 0 on the ordinary path.
+                const uint32_t unit =
+                    Tiled2DOffset(base0X + x, base0Y + y, srcPitchUnits, log2bpu);
+                const uint64_t off = uint64_t(unit) * bytesPerUnit;
+                // Bounded by ONE FACE, not by the whole source: `src` already points at
+                // this face, so a unit past `faceBytes` would be read out of the next
+                // face and produce a cube whose seams are each other's pixels.
+                if (off + bytesPerUnit > faceBytes)
+                {
+                    ++skipped;
+                    continue;
+                }
+                CopySwapped(&dstFace[(uint64_t(y) * unitW + x) * bytesPerUnit], src + off,
+                            bytesPerUnit, t.endian);
+            }
+        w.addCount("texture: untiled");
+        if (skipped)
+        {
+            w.addCount("texture: units left BLACK — tiled offset outside the footprint");
+            w.hasSkipped = true;
+            w.skippedUnits = skipped;
+        }
+    }
+    else
+    {
+        for (uint32_t y = 0; y < unitH; y++)
+            CopySwapped(&dstFace[uint64_t(y) * unitW * bytesPerUnit],
+                        src + uint64_t(y) * srcPitchUnits * bytesPerUnit,
+                        uint64_t(unitW) * bytesPerUnit, t.endian);
+        w.addCount("texture: linear");
+    }
+    } // for each cube face
+    w.decBaseNs += CycNow() - decBaseT0;
+
+    // THE MIP CHAIN, levels 1..n — the input this renderer declared and then discarded
+    // for the whole of phase 5 (part 39).
+    //
+    // A Xenos fetch constant names TWO addresses. `t.address` holds level 0 and nothing
+    // else; `t.mipAddress` holds levels 1..t.mipMax. Uploading a one-level image and
+    // leaving the sampler's mipmapMode at LINEAR is not "no mipmapping is needed here",
+    // it is "there is no level below 0 to select", so every minified surface in the game
+    // has been sampling full-resolution texels at whatever rate the rasteriser happened
+    // to land on. Item 00i — buildings that read as flat panels until you walk up to
+    // them, which the R4 hardware traces show fully textured at every distance — is the
+    // symptom that sent us looking, and the fetch constants say hardware has a chain
+    // here on the majority of its fetches.
+    //
+    // WHERE EACH LEVEL LIVES, and every clause of this was checked against hardware's
+    // own bytes rather than reasoned about (docs/phase5-notes.md 6bq):
+    //   * level 1 starts at `mipAddress` exactly;
+    //   * each subsequent level starts at the accumulated TILED FOOTPRINT of the levels
+    //     before it — its own pitch rounded up to 32 units by its own rows rounded up to
+    //     32, which for a level smaller than one tile is a whole tile;
+    //   * a level's pitch is derived from ITS OWN width, not from the base level's
+    //     `pitchBlocks`, which describes level 0 only.
+    // Decoded out of the R4 trace, level 1 of a 256x64 sign and levels 1..2 of a 512x512
+    // wall are clean half- and quarter-size copies of their base — same mean colour,
+    // steadily fewer distinct colours, which is what a mip chain looks like and what a
+    // wrong offset does not.
+    //
+    // WHERE IT STOPS, and it stops LOUDLY. `packedMips` says the tail of the chain —
+    // the levels of texel extent <= 16 — shares one tile at sub-tile offsets. From
+    // part 39 to part 41 those were declined wholesale; part 41 DERIVED the square
+    // DXT offsets from hardware's own bytes (the block comment at the tail check in
+    // the loop below carries the census), so square DXT1/DXT5 tail levels down to
+    // 4x4 texels are taken now. Everything the census could not derive — non-square
+    // tails, other formats, sub-block levels — is still DECLINED AND COUNTED rather
+    // than guessed at, because a guessed low mip is a wrong colour on a distant
+    // surface, which is indistinguishable from the defect being fixed (gotcha 5).
+    //
+    // CW_VK_NO_MIPS=1 uploads level 0 alone — the pre-part-39 renderer, same binary.
+    static const bool noMips = EnvOn("CW_VK_NO_MIPS");
+    copies.clear();
+    {
+        VkBufferImageCopy c0{};
+        c0.bufferOffset = 0;
+        c0.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers };
+        c0.imageExtent = { t.width, t.height, 1 };
+        copies.push_back(c0);
+    }
+    levelCount = 1;
+    if (!noMips && layers == 1 && t.mipAddress && t.mipMax >= 1)
+    {
+        uint64_t chainOff = 0;      // byte offset of the level being read, from mipAddress
+        // THE PREVIOUS LEVEL'S ENDPOINT LUMA, CARRIED (part 77). The divergence guard below
+        // used to call `endpointLuma` on BOTH levels every iteration — so level 0, which is
+        // the biggest buffer in the chain (128 KB for a 512x512 DXT1), was walked again for
+        // every level, and every interior level was walked twice. The value it computes for
+        // `cur` at level L is bit-for-bit the value it would compute for `prev` at L+1: the
+        // range is the same (`prevAt = copies.back().bufferOffset` is exactly this level's
+        // `at`, and `at - prevAt` is exactly this level's `lDstBytes`), the summation order
+        // is the same, and it is the same function. So carrying it is not an approximation.
+        //
+        // Measured before the change: the two mip guards together were 55.1 ms of a 494.3 ms
+        // decode — MORE than the base-level untile (51.3 ms) — and they appear in no plan.
+        double prevLuma = -2.0;     // -2 = not computed yet; -1 is endpointLuma's own "empty"
+        for (uint32_t level = 1; level <= t.mipMax && level < 16; level++)
+        {
+            const uint32_t lw = std::max(1u, t.width >> level);
+            const uint32_t lh = std::max(1u, t.height >> level);
+            const uint32_t luW = (lw + blockDim - 1) / blockDim;
+            const uint32_t luH = (lh + blockDim - 1) / blockDim;
+            const uint32_t lPitch = t.tiled ? ((luW + 31) & ~31u) : luW;
+            const uint32_t lRows = t.tiled ? ((luH + 31) & ~31u) : luH;
+            const uint64_t lFootprint = uint64_t(lPitch) * lRows * bytesPerUnit;
+            // THE PACKED TAIL (part 41, item 2). Levels of texel extent <= 16 share
+            // ONE tile at the accumulated offset, each at a block offset inside it.
+            // The offsets were BRUTE-FORCED against hardware's own bytes, not taken
+            // from a remembered table (tools/packed_mip_derive.py over all eight R4
+            // traces): a square level of width W blocks sits at block (W, 0) — the
+            // 16-texel level at (4,0), 8 at (2,0), 4 at (1,0) — with 7,466 of 7,515
+            // informative votes agreeing across DXT1 and DXT5. What the census could
+            // NOT derive is declined and counted exactly as the whole tail was
+            // before: non-square tail levels (9 votes, inconsistent), formats other
+            // than DXT1/DXT5 (never sampled by the scorer), and sub-block levels
+            // (below 4 texels the offset cannot be block-aligned at all).
+            // CW_VK_NO_MIP_TAIL=1 is the tail-only same-binary arm: isTail never
+            // fires, so the walk reads the tail tile at (0,0) and advances past it,
+            // which is byte-for-byte the part-39/40 behaviour (the chain then ends
+            // on the mostly-empty or divergence check below). CW_VK_NO_MIPS=1
+            // remains the whole-feature arm.
+            static const bool noTail = EnvOn("CW_VK_NO_MIP_TAIL");
+            const bool isTail = !noTail && t.tiled && std::max(lw, lh) <= 16u;
+            uint32_t tailBlockX = 0;
+            if (isTail)
+            {
+                if (t.format != xenos::kFmt_DXT1 && t.format != xenos::kFmt_DXT4_5)
+                {
+                    w.addCount("mip: packed tail UNDERIVED for this format — chain ends");
+                    break;
+                }
+                if (lw != lh)
+                {
+                    w.addCount("mip: packed tail NON-SQUARE — underived, chain ends");
+                    break;
+                }
+                if (lw < 4)
+                {
+                    w.addCount("mip: sub-block tail level — chain ends");
+                    break;
+                }
+                tailBlockX = luW;
+            }
+            if (!w.mipBase || uint64_t(uint32_t(chainOff)) + lFootprint > w.mipLimit)
+            {
+                w.addCount("mip: level source outside the physical arena");
+                break;
+            }
+            // Append this level's untiled pixels to the same staging image the base
+            // level went into; the copy regions below name where each one starts.
+            const uint64_t lDstBytes = uint64_t(luW) * luH * bytesPerUnit;
+            const size_t at = pixels.size();
+            const uint64_t decMipT0 = CycNow();
+            pixels.resize(at + size_t(lDstBytes));
+            const uint8_t* lsrc = w.mipBase + chainOff;
+            uint8_t* ldst = pixels.data() + at;
+            if (t.tiled)
+            {
+                uint32_t log2bpu = 0;
+                while ((1u << log2bpu) < bytesPerUnit)
+                    ++log2bpu;
+                for (uint32_t y = 0; y < luH; y++)
+                    for (uint32_t x = 0; x < luW; x++)
+                    {
+                        // tailBlockX shifts a packed-tail level to its derived
+                        // position inside the shared tile; 0 for unpacked levels.
+                        const uint64_t off =
+                            uint64_t(Tiled2DOffset(tailBlockX + x, y, lPitch,
+                                                   log2bpu)) * bytesPerUnit;
+                        if (off + bytesPerUnit > lFootprint)
+                            continue;
+                        CopySwapped(&ldst[(uint64_t(y) * luW + x) * bytesPerUnit],
+                                    lsrc + off, bytesPerUnit, t.endian);
+                    }
+            }
+            else
+            {
+                for (uint32_t y = 0; y < luH; y++)
+                    CopySwapped(&ldst[uint64_t(y) * luW * bytesPerUnit],
+                                lsrc + uint64_t(y) * lPitch * bytesPerUnit,
+                                uint64_t(luW) * bytesPerUnit, t.endian);
+            }
+            w.decMipNs += CycNow() - decMipT0;
+            const uint64_t decMipChkT0 = CycNow();
+            // IS THERE ACTUALLY A LEVEL HERE? Count the blocks that came back non-empty.
+            //
+            // This replaces the extent rule the first implementation stopped on — "break
+            // at the first level narrower than a macro tile" — which threw away levels
+            // that are demonstrably present, and they are the ones distant geometry needs
+            // most. Read out of hardware's own chains, a 512x512 DXT1's levels 1..4 sit at
+            // the ACCUMULATED FULL-TILE offsets this loop already computes, and each tile
+            // contains exactly that level's block count — 4096, 1024, 256, 64 — with the
+            // luma holding (83.7, 82.2, 80.1, 76.0, 71.0) and distinct blocks falling
+            // monotonically. Two independent textures agree clause for clause. Level 5 is
+            // where the genuinely packed tail starts, and there the count stops matching:
+            // one chain reads 27 blocks where 16 are expected, another 533.
+            //
+            // So the terminator is THE DATA, not the extent. A level whose tile comes back
+            // mostly empty is padding or somebody else's, and it ends the chain. That is
+            // self-limiting per texture, which a fixed extent threshold cannot be — the
+            // packed tail begins at a different level depending on how the guest laid the
+            // texture out, so this asks each chain where its own tail starts.
+            //
+            // It runs BEFORE the divergence guard below deliberately: a mostly-empty tile
+            // also reads as "diverges from the level above", and calling that a rule
+            // violation would hide an ordinary end-of-chain behind an alarm.
+            {
+                static const bool mgVerifyEmpty = EnvOn("CW_VK_VERIFY_MIP_GUARD");
+                static const bool mgPoisonEmpty = EnvOn("CW_VK_VERIFY_MIP_GUARD_POISON");
+                size_t nonEmpty = 0;
+                // WORD-AT-A-TIME for the 8- and 16-byte units, which is DXT1 and DXT5 and
+                // therefore almost every texture in this title. Same predicate — a unit is
+                // empty iff every byte in it is zero — expressed as one or two unaligned
+                // 64-bit loads instead of a byte loop with a branch per byte. The general
+                // byte path stays for every other unit size, so nothing is assumed about
+                // the format set.
+                if (mgVerifyEmpty)
+                {
+                    size_t was = 0;
+                    for (size_t o = 0; o + bytesPerUnit <= size_t(lDstBytes);
+                         o += bytesPerUnit)
+                    {
+                        bool zero = true;
+                        for (uint32_t k = 0; k < bytesPerUnit; k++)
+                            if (ldst[o + k]) { zero = false; break; }
+                        if (!zero)
+                            ++was;
+                    }
+                    w.mgEmptyWas = was;
+                }
+                if (bytesPerUnit == 8 || bytesPerUnit == 16)
+                {
+                    const uint32_t words = bytesPerUnit / 8;
+                    for (size_t o = 0; o + bytesPerUnit <= size_t(lDstBytes);
+                         o += bytesPerUnit)
+                    {
+                        uint64_t acc = 0, w;
+                        for (uint32_t k = 0; k < words; k++)
+                        {
+                            memcpy(&w, ldst + o + k * 8, 8);
+                            acc |= w;
+                        }
+                        if (acc)
+                            ++nonEmpty;
+                    }
+                }
+                else
+                {
+                    for (size_t o = 0; o + bytesPerUnit <= size_t(lDstBytes);
+                         o += bytesPerUnit)
+                    {
+                        bool zero = true;
+                        for (uint32_t k = 0; k < bytesPerUnit; k++)
+                            if (ldst[o + k]) { zero = false; break; }
+                        if (!zero)
+                            ++nonEmpty;
+                    }
+                }
+                if (mgVerifyEmpty)
+                {
+                    ++w.mgChecked;
+                    const size_t got = mgPoisonEmpty ? nonEmpty + 1 : nonEmpty;
+                    if (got != w.mgEmptyWas)
+                        ++w.mgDisagree;
+                }
+                if (nonEmpty * 2 < size_t(luW) * luH)
+                {
+                    w.addCount("mip: PACKED TAIL REACHED — level mostly empty, chain ends here");
+                    pixels.resize(at);
+                    w.decMipChkNs += CycNow() - decMipChkT0;
+                    break;
+                }
+            }
+
+            // IS THIS LEVEL PLAUSIBLY THE SAME PICTURE, one octave down?
+            //
+            // The offset rule above was verified by hand against exactly TWO of
+            // hardware's chains. That is enough to believe it and not enough to ship it
+            // silently: a wrong offset serves a neighbouring texture's bytes as a mip
+            // level, and the symptom — a distant surface in the wrong colour — is
+            // indistinguishable from the defect this whole change is aimed at, so it
+            // would be invisible in exactly the measurement meant to judge it.
+            //
+            // The check is the same INVARIANT the layout was confirmed with (§6bq): a
+            // correct level holds the same average as the level above it, with fewer
+            // distinct colours. For DXT1/DXT5 the two RGB565 colour ENDPOINTS of each
+            // block are that average cheaply — the 2-bit indices are near-uniform noise
+            // and would swamp a plain byte mean, which is why this reads endpoints and
+            // not bytes. It REJECTS (see below); it began life as a counter, and the
+            // first thing it counted was a real defect.
+            if (t.format == xenos::kFmt_DXT1 || t.format == xenos::kFmt_DXT4_5)
+            {
+                const uint32_t blockBytes = (t.format == xenos::kFmt_DXT1) ? 8u : 16u;
+                const uint32_t endpointAt = (t.format == xenos::kFmt_DXT1) ? 0u : 8u;
+                auto endpointLuma = [&](const uint8_t* p, size_t bytes) {
+                    double sum = 0;
+                    size_t n = 0;
+                    for (size_t off = 0; off + blockBytes <= bytes; off += blockBytes)
+                        for (uint32_t e = 0; e < 2; e++)
+                        {
+                            const uint32_t c565 = p[off + endpointAt + e * 2] |
+                                                  (p[off + endpointAt + e * 2 + 1] << 8);
+                            sum += ((c565 >> 11) & 31) * (255.0 / 31) * 0.299 +
+                                   ((c565 >> 5) & 63) * (255.0 / 63) * 0.587 +
+                                   (c565 & 31) * (255.0 / 31) * 0.114;
+                            ++n;
+                        }
+                    return n ? sum / double(n) : -1.0;
+                };
+                static const bool mgVerify = EnvOn("CW_VK_VERIFY_MIP_GUARD");
+                static const bool mgPoison = EnvOn("CW_VK_VERIFY_MIP_GUARD_POISON");
+                if (prevLuma == -2.0)
+                {
+                    const size_t prevAt = copies.back().bufferOffset;
+                    prevLuma = endpointLuma(pixels.data() + prevAt, at - prevAt);
+                }
+                if (mgVerify)
+                {
+                    // The pre-part-77 computation, in full: walk the previous level again.
+                    const size_t prevAt = copies.back().bufferOffset;
+                    const double was = endpointLuma(pixels.data() + prevAt, at - prevAt);
+                    ++w.mgChecked;
+                    const double got = mgPoison ? prevLuma + 1.0 : prevLuma;
+                    if (got != was)
+                        ++w.mgDisagree;
+                }
+                const double prev = prevLuma;
+                const double cur = endpointLuma(ldst, size_t(lDstBytes));
+                prevLuma = cur;   // this level IS the next level's `prev`
+                if (prev >= 0 && cur >= 0 && std::fabs(prev - cur) > 32.0)
+                {
+                    // AND IT REJECTS, because the guard found real failures the moment
+                    // it ran: eight textures on the outdoor route whose level 1 reads
+                    // about a THIRD of its base's luma, every one of them a surface
+                    // whose level 1 is narrower than a tile. A consistent factor rather
+                    // than noise says we are reading a sparse scatter of a tightly
+                    // packed level at the wrong pitch — i.e. the accumulation rule does
+                    // not describe these shapes, exactly as `packedMips` warns. Binding
+                    // them anyway would paint distant small-textured surfaces too dark,
+                    // which is the defect class this change exists to fix.
+                    //
+                    // Dropping the level and stopping the chain is the conservative
+                    // answer: this texture keeps the levels that passed, and the ones
+                    // below are declined like any other packed tail.
+                    w.addCount("mip: level REJECTED — diverges from the level above");
+                    w.mipRejected = true;
+                    w.mipRejLevel = level;
+                    w.mipRejCur = cur;
+                    w.mipRejPrev = prev;
+                    w.mipRejChainOff = chainOff;
+                    pixels.resize(at);
+                    w.decMipChkNs += CycNow() - decMipChkT0;
+                    break;
+                }
+            }
+            w.decMipChkNs += CycNow() - decMipChkT0;
+            VkBufferImageCopy c{};
+            c.bufferOffset = at;
+            c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1 };
+            c.imageExtent = { lw, lh, 1 };
+            copies.push_back(c);
+            levelCount = level + 1;
+            // The engagement evidence: a tail level that passed both guards and is
+            // in the upload. Without this the whole change is invisible in a log
+            // (gotcha 151 — and 308's alpha-test counter sat at zero for two parts
+            // because nobody could read a counter that did not exist).
+            if (isTail)
+                w.addCount("mip: packed tail level TAKEN");
+            // Tail levels SHARE their tile, so the walk must not advance past it —
+            // advancing per level was exactly what made the pre-part-41 read land on
+            // empty blocks and end every chain at "PACKED TAIL REACHED".
+            if (!isTail)
+                chainOff += lFootprint;
+        }
+        w.addCount(levelCount > 1 ? "mip: chain uploaded" : "mip: chain declared but no level taken");
+    }
+    else if (!noMips && layers == 1 && smallPacked && !t.mipAddress && t.mipMax >= 1)
+    {
+        // THE SMALL-PACKED CHAIN (part 59, the R6 gas-sign trace). A texture whose
+        // shorter dimension is <= 16 carries its WHOLE chain — base and mips — inside
+        // the one tile at `t.address`, with `mipAddr = 0`, so the `t.mipAddress` gate
+        // above skipped these chains entirely for the whole of phase 5. Every level is
+        // read from the base tile at PackedLevelOffset's position. 79 distinct
+        // textures in one R6 street frame are in this class; the sign's letters and
+        // disc far-LOD sheets are the worked examples (phase5-notes §6co).
+        //
+        // The mostly-empty and divergence guards of the unpacked walk are not
+        // repeated here: the layout is not an accumulation model that can drift —
+        // it was verified per-class against hardware bytes (69/70 informative chains
+        // consistent, see PackedLevelOffset), and a small-packed level never shares
+        // a tile with another texture's data the way an accumulated offset can.
+        uint32_t log2bpu = 0;
+        while ((1u << log2bpu) < bytesPerUnit)
+            ++log2bpu;
+        for (uint32_t level = 1; level <= t.mipMax && level < 16; level++)
+        {
+            const uint32_t lw = std::max(1u, t.width >> level);
+            const uint32_t lh = std::max(1u, t.height >> level);
+            if (lw < blockDim || lh < blockDim)
+            {
+                // Below one block the offset cannot be block-aligned; same decline
+                // as the unpacked tail's.
+                w.addCount("mip: small-packed sub-block level — chain ends");
+                break;
+            }
+            uint32_t px = 0, py = 0;
+            if (!PackedLevelOffset(t.width, t.height, blockDim, level, px, py))
+            {
+                w.addCount("mip: small-packed level claims UNPACKED — chain ends");
+                break;
+            }
+            const uint32_t luW = (lw + blockDim - 1) / blockDim;
+            const uint32_t luH = (lh + blockDim - 1) / blockDim;
+            const uint64_t lDstBytes = uint64_t(luW) * luH * bytesPerUnit;
+            const size_t at = pixels.size();
+            const uint64_t decMipT0 = CycNow();
+            pixels.resize(at + size_t(lDstBytes));
+            uint8_t* ldst = pixels.data() + at;
+            const uint8_t* lsrc = w.srcBase;        // the SAME tile level 0 came from
+            for (uint32_t y = 0; y < luH; y++)
+                for (uint32_t x = 0; x < luW; x++)
+                {
+                    const uint64_t off =
+                        uint64_t(Tiled2DOffset(px + x, py + y, srcPitchUnits,
+                                               log2bpu)) * bytesPerUnit;
+                    if (off + bytesPerUnit > faceBytes)
+                        continue;
+                    CopySwapped(&ldst[(uint64_t(y) * luW + x) * bytesPerUnit],
+                                lsrc + off, bytesPerUnit, t.endian);
+                }
+            w.decMipNs += CycNow() - decMipT0;
+            VkBufferImageCopy c{};
+            c.bufferOffset = at;
+            c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1 };
+            c.imageExtent = { lw, lh, 1 };
+            copies.push_back(c);
+            levelCount = level + 1;
+            w.addCount("mip: small-packed level TAKEN");
+        }
+    }
+    else if (!noMips && layers == 6 && t.mipMax >= 1)
+    {
+        // A cube map's chain is six chains, and the face stride for the mip levels is a
+        // second model on top of the one the base level already assumes. Not attempted,
+        // and counted so the omission is a number rather than a silence.
+        w.addCount("mip: CUBE chain not uploaded");
+    }
+
+
+    // The source content guard, computed from the SAME bytes the decode read (guest
+    // memory on the synchronous path, the snapshot copy on the worker path). The old
+    // position was after the decode and re-read guest memory; this is the same value
+    // for an unchanged buffer and closes the gap where the guest could rewrite it between
+    // decode and hash.
+    {
+        const uint64_t gT0 = CycNow();
+        w.guard = TextureGuard(w.srcBase, size_t(w.srcBytes), nullptr);
+        w.decGuardNs += CycNow() - gT0;
+    }
+    w.faceDstBytes = faceDstBytes;
+    if (w.createImageOnWorker)
+    {
+        const uint64_t imT0 = CycNow();
+        static const bool noSwizzle = EnvOn("CW_VK_NO_TEX_SWIZZLE");
+        const bool isCube = layers == 6;
+        if (!CreateImage(w.image, t.width, t.height, w.format,
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT,
+                         isCube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D,
+                         layers, 1,
+                         noSwizzle ? VkComponentMapping{} : XenosSwizzle(t.swizzle),
+                         levelCount, /*poolMemory=*/true, VK_SAMPLE_COUNT_1_BIT,
+                         /*concurrentWithCopy=*/true))
+            w.imageFailed = true;
+        w.decImageNs += CycNow() - imT0;
+    }
+    w.decCoreNs = w.decAllocNs + w.decBaseNs + w.decMipNs + w.decMipChkNs +
+                  w.decGuardNs + w.decImageNs;
+}
+
+void TexStage_Enqueue(TexUploadWork* w, VkDeviceSize stagingAt);
+void TexStage_WaitAll();
+
+void FlushDecodeWork(TexUploadWork& w)
+{
+    // Flush the worker-side ledgers onto cw-draw (the only thread allowed to mutate
+    // g_stats / the global timing counters).
+    g_texDecAllocNs += w.decAllocNs;
+    g_texDecBaseNs += w.decBaseNs;
+    g_texDecMipNs += w.decMipNs;
+    g_texDecMipChkNs += w.decMipChkNs;
+    g_texDecGuardNs += w.decGuardNs;
+    g_texDecImageNs += w.decImageNs;
+    g_texDecBaseUnits += w.decBaseUnits;
+    g_mgChecked += w.mgChecked;
+    g_mgDisagree += w.mgDisagree;
+    for (const char* lit : w.counts)
+        Count(lit);
+    if (w.hasSkipped)
+    {
+        static int left = 20;
+        if (TakeOne(left))
+            fprintf(stderr,
+                    "[vk] untile %08X %ux%u fmt=%u bpu=%u pitchUnits=%u "
+                    "srcRows=%u srcBytes=%llu: %llu of %llu units (%.1f%%) fell "
+                    "OUTSIDE the footprint and are left black\n",
+                    w.t.address, w.t.width, w.t.height, w.t.format, w.bytesPerUnit,
+                    w.srcPitchUnits, w.srcRows, (unsigned long long)w.srcBytes,
+                    (unsigned long long)w.skippedUnits,
+                    (unsigned long long)(uint64_t(w.unitW) * w.unitH),
+                    100.0 * double(w.skippedUnits) /
+                        double(uint64_t(w.unitW) * w.unitH));
+    }
+    if (w.mipRejected)
+    {
+        static int left = 8;
+        if (TakeOne(left))
+            fprintf(stderr,
+                    "[vk] mip %08X %ux%u fmt=%u level %u: endpoint luma "
+                    "%.1f vs %.1f one level up — this level is probably not "
+                    "this texture, dropping it and the rest of the chain. "
+                    "chain=%08X off=%llu\n",
+                    w.t.address, w.t.width, w.t.height, w.t.format, w.mipRejLevel,
+                    w.mipRejCur, w.mipRejPrev, w.t.mipAddress,
+                    (unsigned long long)w.mipRejChainOff);
+    }
+}
+
+uint32_t FinishDecodedTexture(TexUploadWork& w, uint8_t* base, bool refresh,
+                              TextureEntry* cached)
+{
+    const uint64_t finishT0 = CycNow();
+    FlushDecodeWork(w);
+    const xenos::TextureFetch& t = w.t;
+    auto& pixels = w.pixels;
+    auto& copies = w.copies;
+    uint32_t& levelCount = w.levelCount;
+    const uint64_t key = w.key;
+    const VkFormat format = w.format;
+    const uint32_t bytesPerUnit = w.bytesPerUnit;
+    const uint32_t blockDim = w.blockDim;
+    const uint32_t unitW = w.unitW, unitH = w.unitH;
+    const uint32_t pitchUnits = w.pitchUnits, srcRows = w.srcRows;
+    const uint32_t srcPitchUnits = w.srcPitchUnits;
+    const uint64_t faceBytes = w.faceBytes;
+    const uint64_t faceDstBytes = w.faceDstBytes;
+    const uint64_t faceSrcStride = w.faceSrcStride;
+    (void)faceSrcStride;
+    const uint64_t srcBytes = w.srcBytes;
+    const uint32_t layers = w.layers;
+    const uint32_t va = w.va;
+    static const bool noSwizzle = EnvOn("CW_VK_NO_TEX_SWIZZLE");
+    if (g_texCensus)
+    {
+        TexSource& s = g_texSources.FindOrInsert(t.address & 0x1FFFFFFF);
+        s.width = t.width;
+        s.height = t.height;
+        s.format = t.format;
+        s.uploads++;
+        s.src = base + va;   // the whole source, i.e. all six faces for a cube map
+        s.srcBytes = srcBytes;
+        bool allZero = true;
+        for (uint8_t b : pixels)
+            if (b)
+            {
+                allZero = false;
+                break;
+            }
+        if (allZero)
+            s.zeroUploads++;
+    }
+
+    // CW_VK_MIP_TINT=1 — replace every uploaded chain level's blocks with a solid
+    // colour code (L1 red, L2 green, L3 blue, L4 yellow, L5 magenta, L6 cyan, deeper
+    // white), level 0 untouched. The picture then names the mip level every surface
+    // samples, which no amount of reasoning about gradients can (part 44: data
+    // verified correct at every level, all bias fields zero on both platforms, and
+    // the flat-at-range class still there — the next fact needed is WHICH level the
+    // flat wall actually reads). Diagnostic arm only; DXT1/DXT5 formats only, others
+    // left untinted and counted.
+    static const bool mipTint = EnvOn("CW_VK_MIP_TINT");
+    if (mipTint && (t.format == xenos::kFmt_DXT1 || t.format == xenos::kFmt_DXT4_5))
+    {
+        static const uint16_t kC565[7] = { 0xF800, 0x07E0, 0x001F, 0xFFE0,
+                                           0xF81F, 0x07FF, 0xFFFF };
+        for (size_t ci = 1; ci < copies.size(); ci++)
+        {
+            const VkBufferImageCopy& c = copies[ci];
+            if (c.imageSubresource.mipLevel == 0)
+                continue;
+            const uint16_t col =
+                kC565[std::min<uint32_t>(c.imageSubresource.mipLevel - 1, 6)];
+            const uint32_t luW2 = (c.imageExtent.width + blockDim - 1) / blockDim;
+            const uint32_t luH2 = (c.imageExtent.height + blockDim - 1) / blockDim;
+            const uint64_t bytes = uint64_t(luW2) * luH2 * bytesPerUnit;
+            if (c.bufferOffset + bytes > pixels.size())
+                continue;
+            uint8_t* p = pixels.data() + c.bufferOffset;
+            for (uint64_t o = 0; o + bytesPerUnit <= bytes; o += bytesPerUnit)
+            {
+                uint8_t* b = p + o;
+                if (bytesPerUnit == 16)
+                {
+                    b[0] = b[1] = 0xFF;                  // solid alpha
+                    memset(b + 2, 0, 6);
+                    b += 8;
+                }
+                b[0] = uint8_t(col & 0xFF);
+                b[1] = uint8_t(col >> 8);
+                b[2] = uint8_t(col & 0xFF);
+                b[3] = uint8_t(col >> 8);
+                memset(b + 4, 0, 4);                     // indices -> colour 0
+            }
+        }
+        Count("texture: mip levels TINTED (CW_VK_MIP_TINT)");
+    }
+
+    // CW_VK_TEX_DUMP=<dir> plus CW_VK_TEX_DUMP_ADDR=<hex[,hex]> — write the UNTILED
+    // bytes of those textures out, once per upload: a greyscale PGM for an 8-bit
+    // texture, and a raw .bin of the block payload for everything else.
+    //
+    // It is the only way to separate "our untiling scrambled this texture" from "the
+    // texture is fine and the draw samples it wrong", and those are different
+    // subsystems. A font atlas is the ideal subject: a human can tell a sheet of
+    // glyphs from a sheet of noise instantly, which no aggregate over it can.
+    //
+    // THE .bin PATH IS PART 40's, AND THE GAP IT CLOSES IS WHY IT IS WORTH A COMMENT.
+    // For its whole life this instrument was gated on `bytesPerUnit == 1`, i.e. it could
+    // only ever dump an 8-bit texture — and this title is DXT almost everywhere (of the
+    // 23-frame outdoor census, every foliage, building and character texture is fmt 18 or
+    // 20). So the one instrument whose stated purpose is "did our untiling scramble this"
+    // was blind to the formats that carry the picture, and part 39 answered a tree
+    // question by INFERENCE from a screenshot because of it. The block payload is
+    // untiled and endian-swapped by the loop above exactly as the sampler will see it,
+    // which is what makes the dump decodable offline by tools/tex_decode.py with neither
+    // --tiled nor --swap16 — those two are for raw guest memory, and this is not that.
+    static const char* texDumpDir = Env("CW_VK_TEX_DUMP");
+    static const char* texDumpAddr = Env("CW_VK_TEX_DUMP_ADDR");
+    // Formatted here rather than at the top of the function: this is the one call site
+    // that needs it and it is behind the instrument's own gate, so a run without
+    // CW_VK_TEX_DUMP does not format a string per fetch.
+    char dumpAddrHex[16] = {};
+    if (texDumpDir && texDumpAddr)
+        snprintf(dumpAddrHex, sizeof dumpAddrHex, "%08X", t.address);
+    if (texDumpDir && (!texDumpAddr || strstr(texDumpAddr, dumpAddrHex)))
+    {
+        // ONE FILE PER FACE for a cube map, named by face index. A cube written as one
+        // tall strip would be unreadable exactly where it matters — the question a dump
+        // of a cube answers is "is face 3 the same sky as face 2, or is it face 2 shifted
+        // by the slice stride", and that needs six pictures side by side.
+        //
+        // The name carries the TEXEL extent and the format for a .bin, because that is
+        // what a decoder needs and neither is recoverable from the byte count alone: a
+        // 16 KB DXT5 payload is 256x64 or 128x128 or 512x16, and guessing wrong produces
+        // a plausible picture of the wrong thing (gotcha 302's failure mode exactly).
+        // The PGM keeps the UNIT extent it always had, since that is its own geometry.
+        for (uint32_t face = 0; face < layers; face++)
+        {
+            char path[512];
+            const char* faceSuffix = (layers == 6) ? "_face" : "";
+            char faceNum[16] = {};
+            if (layers == 6)
+                snprintf(faceNum, sizeof faceNum, "%u", face);
+            if (bytesPerUnit == 1)
+                snprintf(path, sizeof path, "%s/tex_%08X_%ux%u%s%s.pgm", texDumpDir,
+                         t.address, unitW, unitH, faceSuffix, faceNum);
+            else
+                snprintf(path, sizeof path, "%s/tex_%08X_%ux%u_fmt%u%s%s.bin", texDumpDir,
+                         t.address, t.width, t.height, t.format, faceSuffix, faceNum);
+            // LEVEL 0 ONLY, and bounded. `pixels` grew a mip chain in part 39, so the
+            // face stride no longer spans the buffer and an unbounded write here would
+            // spill the chain into the file — a dump that decodes as a texture with
+            // garbage past the first level, which is exactly the kind of artifact this
+            // instrument exists to rule out rather than create.
+            const uint64_t at = uint64_t(face) * faceDstBytes;
+            const uint64_t n = (at + faceDstBytes <= pixels.size())
+                                   ? faceDstBytes
+                                   : (at < pixels.size() ? pixels.size() - at : 0);
+            if (FILE* f = n ? fopen(path, "wb") : nullptr)
+            {
+                if (bytesPerUnit == 1)
+                    fprintf(f, "P5\n%u %u\n255\n", unitW, unitH);
+                fwrite(pixels.data() + at, 1, size_t(n), f);
+                fclose(f);
+            }
+        }
+        Count("texture: dumped for CW_VK_TEX_DUMP");
+        // Part 44: ALSO write each uploaded chain level, one file per level, named
+        // with its own texel extent. The flat-at-range hunt needs to see the bytes
+        // the SAMPLER sees at each level — the guest chain was verified correct for
+        // every texture checked, so the remaining data suspect is this staging
+        // buffer, and only a dump of it can clear (or convict) the upload.
+        for (size_t ci = 1; ci < copies.size(); ci++)
+        {
+            const VkBufferImageCopy& c = copies[ci];
+            if (c.imageSubresource.baseArrayLayer != 0 || c.imageSubresource.mipLevel == 0)
+                continue;
+            const uint32_t lw = c.imageExtent.width, lh = c.imageExtent.height;
+            const uint32_t luW2 = (lw + blockDim - 1) / blockDim;
+            const uint32_t luH2 = (lh + blockDim - 1) / blockDim;
+            const uint64_t bytes = uint64_t(luW2) * luH2 * bytesPerUnit;
+            if (c.bufferOffset + bytes > pixels.size())
+                continue;
+            char path[512];
+            snprintf(path, sizeof path, "%s/tex_%08X_L%u_%ux%u_fmt%u.bin", texDumpDir,
+                     t.address, c.imageSubresource.mipLevel, lw, lh, t.format);
+            if (FILE* f = fopen(path, "wb"))
+            {
+                fwrite(pixels.data() + c.bufferOffset, 1, size_t(bytes), f);
+                fclose(f);
+            }
+        }
+    }
+
+    // The refresh arm: same image, same slot, new pixels. No allocation, so it can run
+    // every fetch without exhausting the bindless heap.
+    if (refresh && cached)
+    {
+        // Re-stamp the guard from the bytes we have just read, or a revalidating run
+        // re-uploads this texture on every single fetch for the rest of the run —
+        // which would read as "the fix is ruinously slow" when what is slow is the
+        // instrument never being satisfied.
+        cached->va = va;
+        cached->srcBytes = srcBytes;
+        cached->guard = w.guard;
+        // Re-stamped: this IS a validation, freshly computed. Without it a refresh under
+        // CW_VK_TEX_REFRESH_ALL — which bypasses the guard block entirely — would leave
+        // guardFrame at an older frame and cost the next fetch a redundant hash.
+        cached->guardFrame = R->frame + 1;
+        ++g_texGuardStats.reuploaded;
+        if (pixels.size() <= StagingUsableBytes())
+        {
+            Image& img = cached->image;
+            // A REFRESH WRITES EVERY LEVEL THE IMAGE HAS, not just the base. The cached
+            // image was built with whatever level count its first upload could locate,
+            // and a re-upload that refilled level 0 alone would leave the levels below
+            // it holding the bytes the recycled address used to carry — which is
+            // precisely the stale-texture class part 38 closed, reintroduced one mip
+            // down where nothing close up would ever show it.
+            std::vector<VkBufferImageCopy> use(
+                copies.begin(),
+                copies.begin() + std::min<size_t>(copies.size(), img.levels));
+            const uint64_t at = StagingReserve(pixels.size());
+            memcpy(R->staging.mapped + at, pixels.data(), pixels.size());
+            if (g_texNoBatch)
+            {
+                RunImmediate([&](VkCommandBuffer cb) {
+                    Barrier(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                            VK_IMAGE_ASPECT_COLOR_BIT);
+                    for (VkBufferImageCopy& c : use)
+                        c.bufferOffset += at;
+                    vkCmdCopyBufferToImage(cb, R->staging.buffer, img.image,
+                                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                           uint32_t(use.size()), use.data());
+                    Barrier(cb, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_IMAGE_ASPECT_COLOR_BIT);
+                });
+                g_stagingCursor = g_texSlots[g_texSlot].base;
+            }
+            else
+            {
+                TexUploadJob j;
+                j.image = img.image;
+                j.format = img.format;
+                j.levels = img.levels;
+                j.layers = img.layers;
+                j.oldLayout = img.layout;
+                j.copies = use;
+                for (VkBufferImageCopy& c : j.copies)
+                    c.bufferOffset += at;
+                g_texBatch.push_back(std::move(j));
+                // The post-flush truth, written now because the cache entry may MOVE
+                // before the flush runs (FlatCache::Insert rehashes).
+                img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            }
+            Count("texture: refreshed in place (CW_VK_TEX_REFRESH)");
+        }
+        return cached->slot;
+    }
+
+    const bool isCube = layers == 6;
+
+    // Stage through the upload buffer. Sized once at init; a texture larger than it
+    // is counted and dropped rather than silently truncated. Checked BEFORE a slot is
+    // chosen (Case Zero #21): `pixels` is final here, and refusing now means this path can
+    // never hold a slot or an image it then has to give back.
+    if (pixels.size() > StagingUsableBytes())
+    {
+        Count(isCube ? "texture: CUBE larger than the staging buffer"
+                     : "texture: larger than the staging buffer");
+        if (w.preallocated)
+        {
+            BindDummyTextureSlot(isCube, w.shaderDim, w.slot);
+            return w.slot;
+        }
+        return 0;
+    }
+
+    // Set 2 has its own array of TextureCube views and therefore its own slot space; the
+    // allocation (counter, failed-build free list, or LRU reclaim) is shared with the
+    // async fetch-time reservation in AllocateTextureSlot.
+    uint32_t useSlot;
+    bool slotFromCounter = false;
+    if (w.preallocated)
+    {
+        useSlot = w.slot;
+        slotFromCounter = w.slotFromCounter;
+    }
+    else
+    {
+        useSlot = AllocateTextureSlot(isCube, slotFromCounter);
+        if (useSlot == UINT32_MAX)
+            return 0;
+    }
+
+    TextureEntry entry;
+    entry.key = key;
+    entry.slot = useSlot;
+    entry.lastUsedFrame = R->frame;
+    entry.layers = layers;
+    // The content this image is about to be built from, alongside the descriptor it is
+    // keyed on. See TextureEntry for why the cache needs both.
+    entry.va = va;
+    entry.srcBytes = srcBytes;
+    entry.guard = w.guard;
+    // ...and that guard IS this frame's validation. A texture uploaded during a frame is
+    // fetched again by later draws of the same frame, and without this stamp the very
+    // first of those re-hashes bytes that were read a few microseconds ago. Same `frame +
+    // 1` convention as the check.
+    entry.guardFrame = R->frame + 1;
+    // A COUNTER, NOT A REPAIR. An upload whose every texel is zero is this runtime
+    // saying out loud that it had nothing to give, and one of those (0364B000, a 16x16
+    // DXT1) is drawn over the save-slot thumbnails on the new-game screen as three
+    // opaque black boxes. The obvious repair — treat it as provisional and re-upload
+    // until the guest fills it — was built and MEASURED, and it fires zero times:
+    // none of this boot's 58 all-black uploads ever becomes non-zero at its own texels.
+    // See docs/phase5-notes.md 6aa; the counter stays because it is what named the
+    // texture.
+    {
+        const uint64_t decScanT0 = CycNow();
+        bool allZero = true;
+        for (uint8_t b : pixels)
+            if (b)
+            {
+                allZero = false;
+                break;
+            }
+        // AND UNIFORM, WHICH IS NOT THE SAME QUESTION AND HAD NO COUNTER.
+        //
+        // Part 26 chased a flat (180,180,180) ground for a session with a counter that
+        // could only see BLACK uploads. A texture that decodes to one constant colour —
+        // white, grey, anything — is exactly as broken as one that decodes to zero, and it
+        // produces precisely the symptom being chased: a large surface lit correctly,
+        // shadowed correctly, and carrying no detail at all. Uniformity is tested on the
+        // payload as uploaded, which works for the compressed formats too: a DXT1 image
+        // whose every 8-byte block is identical IS a single-colour image.
+        bool uniform = !pixels.empty();
+        for (size_t i = 8; uniform && i < pixels.size(); i++)
+            if (pixels[i] != pixels[i % 8])
+                uniform = false;
+        g_texDecScanNs += CycNow() - decScanT0;
+        if (uniform && !allZero)
+        {
+            Count("texture: uploaded a SINGLE REPEATED BLOCK — one flat colour");
+            static int left = 12;
+            // A 1x1 texture holds fewer than the eight bytes printed: repeat what it has.
+            const auto px = [&](size_t k) { return pixels[k % pixels.size()]; };
+            if (TakeOne(left))
+                fprintf(stderr,
+                        "[vk] texture %08X %ux%u fmt=%u uploaded UNIFORM: every block is "
+                        "%02X%02X%02X%02X%02X%02X%02X%02X — this surface can only render "
+                        "one flat colour\n",
+                        t.address, t.width, t.height, t.format, px(0), px(1), px(2),
+                        px(3), px(4), px(5), px(6), px(7));
+        }
+        if (allZero)
+        {
+            Count("texture: uploaded entirely BLACK (the guest has not written it)");
+            // A BLACK CUBE MAP IS ITS OWN CASE, and it gets its own line with its address.
+            // The aggregate above sits at ~250 in a long run, so a cube joining it moves a
+            // number nobody would notice — and a black cube map is a whole surface class
+            // losing its reflection, not one 16x16 icon. `01330000` (4x4) is one:
+            // `uploaded BLACK, guest memory is NON-ZERO NOW`, i.e. the texture arrived
+            // after our single upload and the fetch-constant cache froze it black.
+            if (layers == 6)
+                fprintf(stderr,
+                        "[vk] cube %08X %ux%u fmt=%u uploaded ENTIRELY BLACK — every "
+                        "reflection sampling it is dead\n",
+                        t.address, t.width, t.height, t.format);
+        }
+    }
+    // Six array layers plus CUBE_COMPATIBLE, viewed as a VK_IMAGE_VIEW_TYPE_CUBE, which
+    // is what set 2's `TextureCube[]` binding requires — a 2D-array view in that heap is
+    // a validation error, not a wrong picture. Vulkan's layer order is +X,-X,+Y,-Y,+Z,-Z
+    // and so is D3D's, so the guest's face order carries across untouched.
+    if (w.preallocated)
+    {
+        // The worker has already created the image; only its debug name is left.
+        entry.image = w.image;
+        NameImage(entry.image, "texture %08X %ux%u fmt=%u %s slot %u", t.address, t.width,
+                  t.height, t.format, isCube ? "CUBE" : "2D", entry.slot);
+    }
+    else
+    {
+        const uint64_t decImageT0 = CycNow();
+        // POOLED (part 77): the last argument. A guest texture's image is never destroyed
+        // while the process runs — see the ImgBlock comment — and one `vkAllocateMemory` per
+        // texture was 350.6 ms of this route's 496.1 ms decode.
+        if (!CreateImage(entry.image, t.width, t.height, format,
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT,
+                         isCube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, layers, 1,
+                         noSwizzle ? VkComponentMapping{} : XenosSwizzle(t.swizzle),
+                         levelCount, /*poolMemory=*/true, VK_SAMPLE_COUNT_1_BIT,
+                         /*concurrentWithCopy=*/true))
+        {
+            Count("texture: image creation failed");
+            // Give the slot back the way it came. Only a slot taken from the counter can be
+            // returned by decrementing it; a recycled one goes to the free list
+            // (Case Zero #21).
+            ReleaseTextureSlot(isCube, useSlot, slotFromCounter);
+            return 0;
+        }
+        NameImage(entry.image, "texture %08X %ux%u fmt=%u %s slot %u", t.address, t.width,
+                  t.height, t.format, isCube ? "CUBE" : "2D", entry.slot);
+        g_texDecImageNs += CycNow() - decImageT0;
+    }
+
+    ++R->guestTexturesThisPass;
+    // OPEN ITEM 0w's real measurement. The staging memcpy and the RunImmediate below are
+    // the cost; the clock spans both because RunImmediate submits and waits on a fence and
+    // a count of uploads cannot see a stall there at all.
+    ++g_texRealUploads;
+    g_texUploadBytes += pixels.size();
+    if (pixels.size() > g_texUploadMaxBytes)
+        g_texUploadMaxBytes = pixels.size();
+    const uint64_t texT0 = CycNow();
+    g_texDecodeNs += w.decCoreNs + (texT0 - finishT0);
+    // The reserve may FLUSH, and that flush is staging-and-submit work, so it belongs
+    // inside this clock and not inside the decode's.
+    const uint64_t at = StagingReserve(pixels.size());
+    if (w.preallocated && !g_texNoBatch)
+        TexStage_Enqueue(&w, at);
+    else
+        memcpy(R->staging.mapped + at, pixels.data(), pixels.size());
+    // One region per mip level, and the base level's region names all six faces of a cube:
+    // the staging buffer holds them tightly packed and in order, which is exactly what a
+    // multi-layer copy expects. The offsets are relative to `pixels`, so the arena's own
+    // offset is added to each.
+    for (VkBufferImageCopy& c : copies)
+        c.bufferOffset += at;
+
+    if (g_texNoBatch)
+    {
+        RunImmediate([&](VkCommandBuffer cb) {
+            Barrier(cb, entry.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_IMAGE_ASPECT_COLOR_BIT);
+            vkCmdCopyBufferToImage(cb, R->staging.buffer, entry.image.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   uint32_t(copies.size()), copies.data());
+            Barrier(cb, entry.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_IMAGE_ASPECT_COLOR_BIT);
+        });
+        g_stagingCursor = g_texSlots[g_texSlot].base;
+    }
+    else
+    {
+        TexUploadJob j;
+        j.image = entry.image.image;
+        j.format = entry.image.format;
+        j.levels = entry.image.levels;
+        j.layers = entry.image.layers;
+        j.oldLayout = entry.image.layout;
+        j.copies = copies;
+        g_texBatch.push_back(std::move(j));
+        // See the TexUploadJob comment: the entry is about to be COPIED into the cache and
+        // the cache can move it, so the layout it will be in after the flush is written
+        // here rather than by a Barrier at flush time.
+        entry.image.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+
+    g_texUploadNs += CycNow() - texT0;
+
+    VkDescriptorImageInfo ii{};
+    ii.imageView = entry.image.view;
+    ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkWriteDescriptorSet wr{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    wr.dstSet = R->sets[isCube ? 2 : 0];
+    wr.dstBinding = 0;
+    wr.dstArrayElement = entry.slot;
+    wr.descriptorCount = 1;
+    wr.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    wr.pImageInfo = &ii;
+    {
+        PDC_SCOPE(descWriteNs);
+        if (g_pardrawCensus)
+            ++g_pdc.descWrites;
+        vkUpdateDescriptorSets(R->device, 1, &wr, 0, nullptr);
+    }
+
+    const uint32_t slot = entry.slot;
+    TexInsert(key, std::move(entry));
+    if (isCube)
+    {
+        Count("texture: CUBE MAP uploaded (six faces)");
+        static int left = 8;
+        if (TakeOne(left))
+            fprintf(stderr,
+                    "[vk] cube %08X %ux%u fmt=%u tiled=%u pitchBlk=%u faceBytes=%llu "
+                    "-> set 2 slot %u\n",
+                    t.address, t.width, t.height, t.format, t.tiled ? 1u : 0u,
+                    t.pitchBlocks, (unsigned long long)faceBytes, slot);
+    }
+    else
+        Count("texture: uploaded");
+    return slot;
+}
+
+static void TexWork_WakeWorkers()
+{
+    if (g_gp)
+    {
+        { std::lock_guard<std::mutex> lk(g_gp->mx); }
+        g_gp->wake.notify_all();
+    }
+}
+
+bool TexDecode_WorkerDrain(unsigned)
+{
+    TexWorkTask task;
+    TexDecodeState& s = TD();
+    {
+        std::lock_guard<std::mutex> lk(s.queueMx);
+        if (s.queue.empty())
+            return false;
+        task = s.queue.front();
+        s.queue.pop_front();
+    }
+    if (task.copy)
+    {
+        // Staging data only: src is the job's immutable decoded pixels, dst is a
+        // disjoint slice of R->staging reserved on cw-draw. No renderer ledgers or
+        // Vulkan objects are touched.
+        memcpy(R->staging.mapped + task.stagingAt, task.w->pixels.data(),
+               task.w->pixels.size());
+    }
+    else
+        DecodeTextureCore(*task.w);
+    {
+        std::lock_guard<std::mutex> lk(s.doneMx);
+        if (task.copy)
+            s.copyDone.fetch_add(1, std::memory_order_acq_rel);
+        else
+            s.jobsDone.fetch_add(1, std::memory_order_acq_rel);
+        s.doneCv.notify_all();
+    }
+    return true;
+}
+
+void TexDecode_Enqueue(TexDecodeJob* job)
+{
+    TexDecodeState& s = TD();
+    s.jobsTotal.fetch_add(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(s.queueMx);
+        s.queue.push_back(TexWorkTask{ &job->w, 0, false });
+    }
+    TexWork_WakeWorkers();
+}
+
+void TexStage_Enqueue(TexUploadWork* w, VkDeviceSize stagingAt)
+{
+    TexDecodeState& s = TD();
+    s.copyTotal.fetch_add(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(s.queueMx);
+        s.queue.push_back(TexWorkTask{ w, stagingAt, true });
+    }
+    TexWork_WakeWorkers();
+}
+
+static void TexWork_Wait(std::atomic<size_t>& total, std::atomic<size_t>& done)
+{
+    TexDecodeState& s = TD();
+    for (;;)
+    {
+        if (TexDecode_WorkerDrain(0))
+            continue;
+        std::unique_lock<std::mutex> lk(s.doneMx);
+        if (done.load(std::memory_order_acquire) >= total.load(std::memory_order_acquire))
+        {
+            done.store(0, std::memory_order_relaxed);
+            total.store(0, std::memory_order_relaxed);
+            return;
+        }
+        s.doneCv.wait_for(lk, std::chrono::milliseconds(1));
+    }
+}
+
+void TexDecode_WaitAll()
+{
+    TexDecodeState& s = TD();
+    TexWork_Wait(s.jobsTotal, s.jobsDone);
+}
+
+void TexStage_WaitAll()
+{
+    TexDecodeState& s = TD();
+    TexWork_Wait(s.copyTotal, s.copyDone);
+}
+
+void FinalizePendingTextures()
+{
+    TexDecodeState& s = TD();
+    if (s.frameJobs.empty())
+        return;
+    TexDecode_WaitAll();
+    for (auto& jp : s.frameJobs)
+    {
+        TexUploadWork& w = jp->w;
+        if (w.decodeFailed || w.imageFailed)
+        {
+            FlushDecodeWork(w);
+            BindDummyTextureSlot(w.layers == 6, w.shaderDim, w.slot);
+            Count("texture: async decode/image failed — slot bound to dummy");
+        }
+        else
+            FinishDecodedTexture(w, w.base, false, nullptr);
+        s.pendingSlots.erase(w.key);
+    }
+    // Wait for the staging memcpy tasks dispatched into the workers; the frame submit
+    // below must not submit a copy before its staging bytes exist. They overlap with the
+    // finalize loop above, so this usually returns after the last job only.
+    TexStage_WaitAll();
+    s.frameJobs.clear();
+    s.pendingSlots.clear();
+    std::lock_guard<std::mutex> lk(s.doneMx);
+    s.jobsDone.store(0);
+    s.jobsTotal.store(0);
+    s.copyDone.store(0);
+    s.copyTotal.store(0);
+}
+
 uint32_t UploadTextureUncached(uint8_t* base, const uint32_t* regs, uint32_t constIdx,
-                               uint32_t shaderDim);
+                               uint32_t shaderDim, TextureEntry** outEntry = nullptr);
 
 uint32_t UploadTexture(uint8_t* base, const uint32_t* regs, uint32_t constIdx,
                        uint32_t shaderDim)
@@ -10326,6 +13079,26 @@ uint32_t UploadTexture(uint8_t* base, const uint32_t* regs, uint32_t constIdx,
         return !off;
     }();
     static const bool verify = EnvOn("CW_VK_TEXMEMO_VERIFY");
+    // CW_VK_TEXMEMO_OLD_LOOKUP=1 — the pre-cache-layout control: after a memo miss,
+    // re-hash the key and look the entry up a second time just to stamp its recency.
+    // UploadTextureUncached now hands the cache-hit entry back directly, so the common
+    // miss (a plain cached texture) pays one lookup instead of two.
+    static const bool oldLookup = [] {
+        const bool o = EnvOn("CW_VK_TEXMEMO_OLD_LOOKUP");
+        fprintf(stderr, o ? "[texmemo] CW_VK_TEXMEMO_OLD_LOOKUP=1 — two lookups on every "
+                            "memo miss (the control arm)\n"
+                          : "[texmemo] one lookup on a memo miss "
+                            "(CW_VK_TEXMEMO_OLD_LOOKUP=1 is the control)\n");
+        return o;
+    }();
+    static const bool oneWay = [] {
+        const bool o = EnvOn("CW_VK_TEXMEMO_1WAY");
+        fprintf(stderr, o ? "[texmemo] CW_VK_TEXMEMO_1WAY=1 — one memo entry per slot "
+                            "(the control arm)\n"
+                          : "[texmemo] two memo entries per slot "
+                            "(CW_VK_TEXMEMO_1WAY=1 is the control)\n");
+        return o;
+    }();
     // THE VERIFIER'S POSITIVE CONTROL (part 122). The verifier had read 0 disagreements
     // over ~1 billion lookups across two parts and had never once been shown able to
     // read anything else (gotcha 30). Under this arm a memo hit compares the REAL answer
@@ -10344,44 +13117,75 @@ uint32_t UploadTexture(uint8_t* base, const uint32_t* regs, uint32_t constIdx,
     {
         TexSlotMemo& m = g_texMemo[constIdx];
         const uint32_t* r = &regs[xenos::kFetchConstantBase + constIdx * 6];
-        if (m.gen == g_texGen && m.dim == shaderDim &&
-            std::memcmp(m.regs, r, sizeof(m.regs)) == 0)
+        const uint32_t ways = oneWay ? 1u : 2u;
+        TexSlotMemoEntry* hit = nullptr;
+        for (uint32_t k = 0; k < ways; ++k)
+        {
+            // No `%`: this runs once per texture fetch, and the modulus of a runtime
+            // denominator is a division. `last` is 0/1, so the other way is its xor.
+            const uint32_t idx = oneWay ? 0u
+                                        : (k ? (uint32_t(m.last) ^ 1u)
+                                             : uint32_t(m.last));
+            TexSlotMemoEntry& e = m.e[idx];
+            if (e.gen == g_texGen && e.dim == shaderDim &&
+                std::memcmp(e.regs, r, sizeof(e.regs)) == 0)
+            {
+                hit = &e;
+                if (k)
+                    m.last = uint8_t(idx);
+                break;
+            }
+        }
+        if (hit)
         {
             ++g_texMemoHits;
-            if (m.entry)
-                m.entry->lastUsedFrame = R->frame;   // the stamp TexFind would have made
+            if (hit->entry)
+                hit->entry->lastUsedFrame = R->frame; // the stamp TexFind would have made
             if (!verify)
-                return m.slot;
+                return hit->slot;
             const uint32_t real = UploadTextureUncached(base, regs, constIdx, shaderDim);
-            if (real != m.slot + (verifyPoison ? 1u : 0u))
+            if (real != hit->slot + (verifyPoison ? 1u : 0u))
             {
                 if (g_texMemoDisagree++ < 8)
                     fprintf(stderr, "[texmemo] DISAGREEMENT slot %u dim %u: memo %u real "
-                                    "%u (gen %llu)\n", constIdx, shaderDim, m.slot, real,
+                                    "%u (gen %llu)\n", constIdx, shaderDim, hit->slot, real,
                             (unsigned long long)g_texGen);
                 return real;
             }
-            return m.slot;
+            return hit->slot;
         }
         ++g_texMemoMiss;
-        const uint32_t slot = UploadTextureUncached(base, regs, constIdx, shaderDim);
-        std::memcpy(m.regs, r, sizeof(m.regs));
-        m.dim = shaderDim;
-        m.gen = g_texGen;
-        m.slot = slot;
+        TextureEntry* hitEntry = nullptr;
+        const uint32_t slot =
+            UploadTextureUncached(base, regs, constIdx, shaderDim, &hitEntry);
+        const uint32_t dst = oneWay ? 0u : (uint32_t(m.last) ^ 1u);
+        TexSlotMemoEntry& e = m.e[dst];
+        std::memcpy(e.regs, r, sizeof(e.regs));
+        e.dim = shaderDim;
+        e.gen = g_texGen;
+        e.slot = slot;
         // Only a table answer carries a stampable entry. Snapshot and dummy answers do
-        // not live in R->textures, and the generation already invalidates them.
-        m.entry = TexFind(TexMemoKey(regs, constIdx, shaderDim));
-        if (m.entry && m.entry->slot != slot)
-            m.entry = nullptr;      // the answer did not come from the table
+        // not live in R->textures, and the generation already invalidates them. The
+        // normal cached-hit return hands its entry back, so the second hash-and-lookup
+        // only runs for the rare answers that did not come from the table (uploads,
+        // snapshots, dummies) or under the old-lookup control arm.
+        if (!oldLookup && hitEntry)
+            e.entry = hitEntry;
+        else
+            e.entry = TexFind(TexMemoKey(regs, constIdx, shaderDim));
+        if (e.entry && e.entry->slot != slot)
+            e.entry = nullptr;      // the answer did not come from the table
+        m.last = uint8_t(dst);
         return slot;
     }
     return UploadTextureUncached(base, regs, constIdx, shaderDim);
 }
 
 uint32_t UploadTextureUncached(uint8_t* base, const uint32_t* regs, uint32_t constIdx,
-                               uint32_t shaderDim)
+                               uint32_t shaderDim, TextureEntry** outEntry)
 {
+    if (outEntry)
+        *outEntry = nullptr;
     ProfScope _p(&g_prof.textures);
     // One increment, unconditionally. The PROFILER's `textures` phase already times this
     // function, but `ProfScope` records nothing unless `CW_VK_PROFILE` is set — and that
@@ -10628,7 +13432,12 @@ uint32_t UploadTextureUncached(uint8_t* base, const uint32_t* regs, uint32_t con
             }
         }
         static const bool cubeFromGuest = EnvOn("CW_VK_CUBE_FROM_GUEST");
-        if (!cubeFromGuest)
+        // A block-compressed cube fetch is a texture the title uploaded there, never the
+        // cube it renders (a resolve writes only render formats; see the 2D refusal below).
+        if (IsBlockCompressedFetch(t.format) && !SnapshotAnyFormat())
+            COUNT("texture: compressed CUBE fetch at a resolve destination uploaded from "
+                  "guest memory, not assembled from snapshots");
+        else if (!cubeFromGuest)
             cubeAtResolveDest = true;
         else
             COUNT("texture: CUBE fetch at a resolve destination, uploaded from guest "
@@ -10689,6 +13498,40 @@ uint32_t UploadTextureUncached(uint8_t* base, const uint32_t* regs, uint32_t con
                 else
                     s.snapshotTooOld++;
             }
+        }
+        // A BLOCK-COMPRESSED FETCH IS NEVER A RESOLVE'S CONTENT (Case Zero #21). A resolve
+        // (RB_COPY) writes only render-target formats, so a DXT/DXN/CTX fetch at an
+        // address the snapshot map holds is a texture the title uploaded into memory
+        // that was once a resolve destination. Serving the snapshot there shows a
+        // captured scene image on the textured object, which is what the crowbar report
+        // looks like; a snapshot is served at any age by default (see SnapshotUsable)
+        // and is replaced only when that address is resolved again, so nothing else
+        // would catch it. Serve such fetches from guest memory and say so. It cannot
+        // catch the same reuse by an UNCOMPRESSED texture, which is indistinguishable
+        // from a real resolve read by format alone.
+        //
+        // After the census on purpose, so CW_VK_TEX_CENSUS still records the address as
+        // ever-resolved with its age; and only for a snapshot that would have been
+        // served, so CW_VK_SNAPSHOT_MAX_AGE's "too old" counter keeps its meaning.
+        if (snap != R->snapshots.end() && SnapshotUsable(snap->second) &&
+            IsBlockCompressedFetch(t.format) && !SnapshotAnyFormat())
+        {
+            COUNT("texture: compressed fetch at a resolve-snapshot address served from "
+                  "guest memory, not the snapshot");
+            static int printed = 0;
+            if (printed < 8)
+            {
+                ++printed;
+                fprintf(stderr,
+                        "[vk] texture %08X %ux%u fmt=%u is block-compressed but sits at a "
+                        "resolve-snapshot address (snapshot %ux%u, %llu frames old): "
+                        "serving guest memory, not the snapshot "
+                        "(CW_VK_SNAPSHOT_ANY_FORMAT=1 is the control)\n",
+                        t.address & 0x1FFFFFFF, t.width, t.height, t.format,
+                        snap->second.guestW, snap->second.guestH,
+                        (unsigned long long)(R->frame - snap->second.frameSeen));
+            }
+            snap = R->snapshots.end();
         }
         // CW_VK_NO_DEPTH_FETCH=1 — serve EVERY depth-format fetch the 1x1 white dummy.
         // An ARM, never a fix. It is the cheap way to ask whether a dark mark in the
@@ -10923,7 +13766,23 @@ uint32_t UploadTextureUncached(uint8_t* base, const uint32_t* regs, uint32_t con
         if (!refresh)
         {
             COUNT("texture: cache hit");
+            if (outEntry)
+                *outEntry = cached;
             return cached->slot;
+        }
+    }
+
+    // A texture already queued for async decode in this frame: hand back its reserved
+    // slot. (The cache lookup above missed because the real TextureEntry is inserted at
+    // frame finalize, not at fetch time.)
+    if (!refresh)
+    {
+        TexDecodeState& s = TD();
+        auto it = s.pendingSlots.find(key);
+        if (it != s.pendingSlots.end())
+        {
+            COUNT("texture: async decode pending — slot reused");
+            return it->second;
         }
     }
 
@@ -11012,989 +13871,94 @@ uint32_t UploadTextureUncached(uint8_t* base, const uint32_t* regs, uint32_t con
         return 0;
     }
 
-    // THE DECODE'S OWN CLOCK, and the gap it closes is not small. The upload clock below
-    // starts at the staging memcpy, so everything from here to there — the allocation, the
-    // UNTILING of every mip level, the endian swap, the image creation — was outside it.
-    // On the route's texture-burst frames the measured upload was 55 ms of a 285 ms CPU
-    // recording time, leaving ~230 ms unattributed INSIDE our own upload path, and untiling
-    // is what happens in that gap.
-    const uint64_t texDecodeT0 = CycNow();
+    auto fillWork = [&](TexUploadWork& w) {
+        w.t = t;
+        w.key = key;
+        w.format = format;
+        w.bytesPerUnit = bytesPerUnit;
+        w.blockDim = blockDim;
+        w.unitW = unitW;
+        w.unitH = unitH;
+        w.pitchUnits = pitchUnits;
+        w.srcRows = srcRows;
+        w.srcPitchUnits = srcPitchUnits;
+        w.faceBytes = faceBytes;
+        w.faceSrcStride = faceSrcStride;
+        w.srcBytes = srcBytes;
+        w.layers = layers;
+        w.va = va;
+        w.shaderDim = shaderDim;
+        w.base = base;
+    };
 
-    // Untile (or copy) into a tightly packed staging image, swapping endianness as the
-    // fetch constant asks. The destination is `unitW` wide because that is what the
-    // Vulkan image is; the source is read at its own pitch.
-    const uint64_t faceDstBytes = uint64_t(unitW) * unitH * bytesPerUnit;
-    const uint64_t dstBytes = faceDstBytes * layers;
-    // TIMED SEPARATELY (part 77). `std::vector<uint8_t> pixels(n)` value-initialises, i.e.
-    // it allocates AND writes zero over the whole destination, which is then completely
-    // overwritten by the untile below on every unit that is not skipped. On a 512x512 DXT1
-    // that is 128 KB of stores nobody reads. Whether that matters is a measurement, not an
-    // argument — hence the clock rather than a rewrite.
-    const uint64_t decAllocT0 = CycNow();
-    std::vector<uint8_t> pixels(dstBytes);
-    g_texDecAllocNs += CycNow() - decAllocT0;
-
-    // A SMALL PACKED TEXTURE'S BASE IS NOT AT THE TILE ORIGIN (part 59, the R6
-    // gas-sign trace). When packed_mips is set and the shorter dimension is <= 16,
-    // level 0 itself sits at a packed offset inside the shared tile — see
-    // PackedLevelOffset above for the rule, its provenance and its verification.
-    // CW_VK_NO_PACKED_SMALL=1 is the same-binary control arm for the whole feature
-    // (this offset AND the mipAddr=0 chain below).
-    static const bool noPackedSmall = EnvOn("CW_VK_NO_PACKED_SMALL");
-    uint32_t base0X = 0, base0Y = 0;
-    const bool smallPacked =
-        !noPackedSmall && t.packedMips && t.tiled && layers == 1 &&
-        PackedLevelOffset(t.width, t.height, blockDim, 0, base0X, base0Y);
-    if (smallPacked)
-        Count("texture: small-packed BASE read at its tile offset");
-
-    // The whole untile below is written for one face. Six faces is that loop six times
-    // over, with both cursors advanced by their own stride — so the loop was lifted out
-    // rather than the body being duplicated, and a 2D texture takes exactly the path it
-    // always did with `face` fixed at 0.
-    const uint64_t decBaseT0 = CycNow();
-    g_texDecBaseUnits += uint64_t(unitW) * unitH * layers;
-    for (uint32_t face = 0; face < layers; face++)
+    // The first-sight texture path: snapshot the source and hand the decode to the
+    // guard pool's workers while cw-draw keeps recording; the slot is reserved now and
+    // the image/descriptor/copy are finalized before this frame's submit. A base image
+    // larger than one staging segment (the 32 MB decline the synchronous path already
+    // has) stays on the synchronous path so it returns the dummy exactly as before.
+    const uint64_t baseDstBytes = uint64_t(unitW) * unitH * bytesPerUnit * layers;
+    if (!refresh && baseDstBytes <= StagingUsableBytes() && TexAsyncUsable())
     {
-    const uint8_t* src = base + va + face * faceSrcStride;
-    uint8_t* dstFace = pixels.data() + face * faceDstBytes;
+        auto job = std::make_unique<TexDecodeJob>();
+        TexUploadWork& w = job->w;
+        fillWork(w);
 
-    if (t.tiled)
-    {
-        uint32_t log2bpu = 0;
-        while ((1u << log2bpu) < bytesPerUnit)
-            ++log2bpu;
-        if ((1u << log2bpu) != bytesPerUnit)
+        // Snapshot exactly the source bytes the synchronous decoder would read now.
+        w.baseCopy.assign(base + va, base + va + size_t(srcBytes));
+        w.srcBase = w.baseCopy.data();
+        if (layers == 1 && t.mipAddress && t.mipMax >= 1)
         {
-            // The swizzle is defined in terms of a power-of-two unit size. A format
-            // that is not one cannot be untiled by this routine, and pretending
-            // otherwise would scramble it silently.
-            Count("texture: tiled with a non-power-of-two unit, skipped");
-            return 0;
-        }
-        // THE OUT-OF-FOOTPRINT SKIP IS COUNTED, because a skipped unit is not a
-        // no-op: `pixels` is zero-initialised, so the unit stays ZERO, and an all-zero
-        // DXT1 block decodes to OPAQUE BLACK. The symptom is therefore black rectangles
-        // scattered through an otherwise correct texture — the tiled swizzle interleaves,
-        // so the units that fall outside are not a truncated bottom edge but a pattern
-        // of blocks — and the operator sees it as "the Still Creek sign has smears on
-        // it" while every counter in the renderer reads healthy. It was a bare
-        // `continue` for the whole of phase 5 (gotcha 171: a counter behind an early
-        // return counts the times the early return did not happen).
-        uint64_t skipped = 0;
-        for (uint32_t y = 0; y < unitH; y++)
-            for (uint32_t x = 0; x < unitW; x++)
+            const uint32_t mipVa = PhysToVa(t.mipAddress);
+            if (mipVa >= kPhysArenaBase && mipVa < kPhysArenaEnd)
             {
-                // base0X/base0Y shift a small-packed texture's level 0 to its packed
-                // position inside the shared tile; both are 0 on the ordinary path.
-                const uint32_t unit =
-                    Tiled2DOffset(base0X + x, base0Y + y, srcPitchUnits, log2bpu);
-                const uint64_t off = uint64_t(unit) * bytesPerUnit;
-                // Bounded by ONE FACE, not by the whole source: `src` already points at
-                // this face, so a unit past `faceBytes` would be read out of the next
-                // face and produce a cube whose seams are each other's pixels.
-                if (off + bytesPerUnit > faceBytes)
+                const uint64_t upper = MipSourceUpperBound(t, blockDim, bytesPerUnit);
+                w.mipLimit = std::min<uint64_t>(upper, uint64_t(kPhysArenaEnd) - mipVa);
+                if (w.mipLimit)
                 {
-                    ++skipped;
-                    continue;
+                    w.mipCopy.assign(base + mipVa, base + mipVa + size_t(w.mipLimit));
+                    w.mipBase = w.mipCopy.data();
                 }
-                CopySwapped(&dstFace[(uint64_t(y) * unitW + x) * bytesPerUnit], src + off,
-                            bytesPerUnit, t.endian);
             }
-        Count("texture: untiled");
-        if (skipped)
-        {
-            Count("texture: units left BLACK — tiled offset outside the footprint");
-            static int left = 20;
-            if (TakeOne(left))
-                fprintf(stderr,
-                        "[vk] untile %08X %ux%u fmt=%u bpu=%u pitchUnits=%u "
-                        "srcRows=%u srcBytes=%llu: %llu of %llu units (%.1f%%) fell "
-                        "OUTSIDE the footprint and are left black\n",
-                        t.address, t.width, t.height, t.format, bytesPerUnit,
-                        srcPitchUnits, srcRows, (unsigned long long)srcBytes,
-                        (unsigned long long)skipped,
-                        (unsigned long long)(uint64_t(unitW) * unitH),
-                        100.0 * double(skipped) / double(uint64_t(unitW) * unitH));
         }
-    }
-    else
-    {
-        for (uint32_t y = 0; y < unitH; y++)
-            CopySwapped(&dstFace[uint64_t(y) * unitW * bytesPerUnit],
-                        src + uint64_t(y) * srcPitchUnits * bytesPerUnit,
-                        uint64_t(unitW) * bytesPerUnit, t.endian);
-        Count("texture: linear");
-    }
-    } // for each cube face
-    g_texDecBaseNs += CycNow() - decBaseT0;
 
-    // THE MIP CHAIN, levels 1..n — the input this renderer declared and then discarded
-    // for the whole of phase 5 (part 39).
-    //
-    // A Xenos fetch constant names TWO addresses. `t.address` holds level 0 and nothing
-    // else; `t.mipAddress` holds levels 1..t.mipMax. Uploading a one-level image and
-    // leaving the sampler's mipmapMode at LINEAR is not "no mipmapping is needed here",
-    // it is "there is no level below 0 to select", so every minified surface in the game
-    // has been sampling full-resolution texels at whatever rate the rasteriser happened
-    // to land on. Item 00i — buildings that read as flat panels until you walk up to
-    // them, which the R4 hardware traces show fully textured at every distance — is the
-    // symptom that sent us looking, and the fetch constants say hardware has a chain
-    // here on the majority of its fetches.
-    //
-    // WHERE EACH LEVEL LIVES, and every clause of this was checked against hardware's
-    // own bytes rather than reasoned about (docs/phase5-notes.md 6bq):
-    //   * level 1 starts at `mipAddress` exactly;
-    //   * each subsequent level starts at the accumulated TILED FOOTPRINT of the levels
-    //     before it — its own pitch rounded up to 32 units by its own rows rounded up to
-    //     32, which for a level smaller than one tile is a whole tile;
-    //   * a level's pitch is derived from ITS OWN width, not from the base level's
-    //     `pitchBlocks`, which describes level 0 only.
-    // Decoded out of the R4 trace, level 1 of a 256x64 sign and levels 1..2 of a 512x512
-    // wall are clean half- and quarter-size copies of their base — same mean colour,
-    // steadily fewer distinct colours, which is what a mip chain looks like and what a
-    // wrong offset does not.
-    //
-    // WHERE IT STOPS, and it stops LOUDLY. `packedMips` says the tail of the chain —
-    // the levels of texel extent <= 16 — shares one tile at sub-tile offsets. From
-    // part 39 to part 41 those were declined wholesale; part 41 DERIVED the square
-    // DXT offsets from hardware's own bytes (the block comment at the tail check in
-    // the loop below carries the census), so square DXT1/DXT5 tail levels down to
-    // 4x4 texels are taken now. Everything the census could not derive — non-square
-    // tails, other formats, sub-block levels — is still DECLINED AND COUNTED rather
-    // than guessed at, because a guessed low mip is a wrong colour on a distant
-    // surface, which is indistinguishable from the defect being fixed (gotcha 5).
-    //
-    // CW_VK_NO_MIPS=1 uploads level 0 alone — the pre-part-39 renderer, same binary.
-    static const bool noMips = EnvOn("CW_VK_NO_MIPS");
-    std::vector<VkBufferImageCopy> copies;
-    {
-        VkBufferImageCopy c0{};
-        c0.bufferOffset = 0;
-        c0.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers };
-        c0.imageExtent = { t.width, t.height, 1 };
-        copies.push_back(c0);
+        bool slotFromCounter = false;
+        const uint32_t slot = AllocateTextureSlot(layers == 6, slotFromCounter);
+        if (slot == UINT32_MAX)
+            return 0;
+        w.preallocated = true;
+        w.createImageOnWorker = true;
+        w.slot = slot;
+        w.slotFromCounter = slotFromCounter;
+        TexDecodeState& s = TD();
+        s.pendingSlots.emplace(key, slot);
+        s.frameJobs.emplace_back(std::move(job));
+        TexDecode_Enqueue(s.frameJobs.back().get());
+        COUNT("texture: async decode queued");
+        return slot;
     }
-    uint32_t levelCount = 1;
-    if (!noMips && layers == 1 && t.mipAddress && t.mipMax >= 1)
+
+    TexUploadWork w;
+    fillWork(w);
+    w.srcBase = base + va;
+    if (layers == 1 && t.mipAddress && t.mipMax >= 1)
     {
         const uint32_t mipVa = PhysToVa(t.mipAddress);
-        uint64_t chainOff = 0;      // byte offset of the level being read, from mipAddress
-        // THE PREVIOUS LEVEL'S ENDPOINT LUMA, CARRIED (part 77). The divergence guard below
-        // used to call `endpointLuma` on BOTH levels every iteration — so level 0, which is
-        // the biggest buffer in the chain (128 KB for a 512x512 DXT1), was walked again for
-        // every level, and every interior level was walked twice. The value it computes for
-        // `cur` at level L is bit-for-bit the value it would compute for `prev` at L+1: the
-        // range is the same (`prevAt = copies.back().bufferOffset` is exactly this level's
-        // `at`, and `at - prevAt` is exactly this level's `lDstBytes`), the summation order
-        // is the same, and it is the same function. So carrying it is not an approximation.
-        //
-        // Measured before the change: the two mip guards together were 55.1 ms of a 494.3 ms
-        // decode — MORE than the base-level untile (51.3 ms) — and they appear in no plan.
-        double prevLuma = -2.0;     // -2 = not computed yet; -1 is endpointLuma's own "empty"
-        for (uint32_t level = 1; level <= t.mipMax && level < 16; level++)
+        if (mipVa >= kPhysArenaBase && mipVa < kPhysArenaEnd)
         {
-            const uint32_t lw = std::max(1u, t.width >> level);
-            const uint32_t lh = std::max(1u, t.height >> level);
-            const uint32_t luW = (lw + blockDim - 1) / blockDim;
-            const uint32_t luH = (lh + blockDim - 1) / blockDim;
-            const uint32_t lPitch = t.tiled ? ((luW + 31) & ~31u) : luW;
-            const uint32_t lRows = t.tiled ? ((luH + 31) & ~31u) : luH;
-            const uint64_t lFootprint = uint64_t(lPitch) * lRows * bytesPerUnit;
-            // THE PACKED TAIL (part 41, item 2). Levels of texel extent <= 16 share
-            // ONE tile at the accumulated offset, each at a block offset inside it.
-            // The offsets were BRUTE-FORCED against hardware's own bytes, not taken
-            // from a remembered table (tools/packed_mip_derive.py over all eight R4
-            // traces): a square level of width W blocks sits at block (W, 0) — the
-            // 16-texel level at (4,0), 8 at (2,0), 4 at (1,0) — with 7,466 of 7,515
-            // informative votes agreeing across DXT1 and DXT5. What the census could
-            // NOT derive is declined and counted exactly as the whole tail was
-            // before: non-square tail levels (9 votes, inconsistent), formats other
-            // than DXT1/DXT5 (never sampled by the scorer), and sub-block levels
-            // (below 4 texels the offset cannot be block-aligned at all).
-            // CW_VK_NO_MIP_TAIL=1 is the tail-only same-binary arm: isTail never
-            // fires, so the walk reads the tail tile at (0,0) and advances past it,
-            // which is byte-for-byte the part-39/40 behaviour (the chain then ends
-            // on the mostly-empty or divergence check below). CW_VK_NO_MIPS=1
-            // remains the whole-feature arm.
-            static const bool noTail = EnvOn("CW_VK_NO_MIP_TAIL");
-            const bool isTail = !noTail && t.tiled && std::max(lw, lh) <= 16u;
-            uint32_t tailBlockX = 0;
-            if (isTail)
-            {
-                if (t.format != xenos::kFmt_DXT1 && t.format != xenos::kFmt_DXT4_5)
-                {
-                    Count("mip: packed tail UNDERIVED for this format — chain ends");
-                    break;
-                }
-                if (lw != lh)
-                {
-                    Count("mip: packed tail NON-SQUARE — underived, chain ends");
-                    break;
-                }
-                if (lw < 4)
-                {
-                    Count("mip: sub-block tail level — chain ends");
-                    break;
-                }
-                tailBlockX = luW;
-            }
-            if (!GuestRangeOk(mipVa + uint32_t(chainOff), lFootprint))
-            {
-                Count("mip: level source outside the physical arena");
-                break;
-            }
-            // Append this level's untiled pixels to the same staging image the base
-            // level went into; the copy regions below name where each one starts.
-            const uint64_t lDstBytes = uint64_t(luW) * luH * bytesPerUnit;
-            const size_t at = pixels.size();
-            const uint64_t decMipT0 = CycNow();
-            pixels.resize(at + size_t(lDstBytes));
-            const uint8_t* lsrc = base + mipVa + chainOff;
-            uint8_t* ldst = pixels.data() + at;
-            if (t.tiled)
-            {
-                uint32_t log2bpu = 0;
-                while ((1u << log2bpu) < bytesPerUnit)
-                    ++log2bpu;
-                for (uint32_t y = 0; y < luH; y++)
-                    for (uint32_t x = 0; x < luW; x++)
-                    {
-                        // tailBlockX shifts a packed-tail level to its derived
-                        // position inside the shared tile; 0 for unpacked levels.
-                        const uint64_t off =
-                            uint64_t(Tiled2DOffset(tailBlockX + x, y, lPitch,
-                                                   log2bpu)) * bytesPerUnit;
-                        if (off + bytesPerUnit > lFootprint)
-                            continue;
-                        CopySwapped(&ldst[(uint64_t(y) * luW + x) * bytesPerUnit],
-                                    lsrc + off, bytesPerUnit, t.endian);
-                    }
-            }
-            else
-            {
-                for (uint32_t y = 0; y < luH; y++)
-                    CopySwapped(&ldst[uint64_t(y) * luW * bytesPerUnit],
-                                lsrc + uint64_t(y) * lPitch * bytesPerUnit,
-                                uint64_t(luW) * bytesPerUnit, t.endian);
-            }
-            g_texDecMipNs += CycNow() - decMipT0;
-            const uint64_t decMipChkT0 = CycNow();
-            // IS THERE ACTUALLY A LEVEL HERE? Count the blocks that came back non-empty.
-            //
-            // This replaces the extent rule the first implementation stopped on — "break
-            // at the first level narrower than a macro tile" — which threw away levels
-            // that are demonstrably present, and they are the ones distant geometry needs
-            // most. Read out of hardware's own chains, a 512x512 DXT1's levels 1..4 sit at
-            // the ACCUMULATED FULL-TILE offsets this loop already computes, and each tile
-            // contains exactly that level's block count — 4096, 1024, 256, 64 — with the
-            // luma holding (83.7, 82.2, 80.1, 76.0, 71.0) and distinct blocks falling
-            // monotonically. Two independent textures agree clause for clause. Level 5 is
-            // where the genuinely packed tail starts, and there the count stops matching:
-            // one chain reads 27 blocks where 16 are expected, another 533.
-            //
-            // So the terminator is THE DATA, not the extent. A level whose tile comes back
-            // mostly empty is padding or somebody else's, and it ends the chain. That is
-            // self-limiting per texture, which a fixed extent threshold cannot be — the
-            // packed tail begins at a different level depending on how the guest laid the
-            // texture out, so this asks each chain where its own tail starts.
-            //
-            // It runs BEFORE the divergence guard below deliberately: a mostly-empty tile
-            // also reads as "diverges from the level above", and calling that a rule
-            // violation would hide an ordinary end-of-chain behind an alarm.
-            {
-                static const bool mgVerifyEmpty = EnvOn("CW_VK_VERIFY_MIP_GUARD");
-                static const bool mgPoisonEmpty = EnvOn("CW_VK_VERIFY_MIP_GUARD_POISON");
-                size_t nonEmpty = 0;
-                // WORD-AT-A-TIME for the 8- and 16-byte units, which is DXT1 and DXT5 and
-                // therefore almost every texture in this title. Same predicate — a unit is
-                // empty iff every byte in it is zero — expressed as one or two unaligned
-                // 64-bit loads instead of a byte loop with a branch per byte. The general
-                // byte path stays for every other unit size, so nothing is assumed about
-                // the format set.
-                if (mgVerifyEmpty)
-                {
-                    size_t was = 0;
-                    for (size_t o = 0; o + bytesPerUnit <= size_t(lDstBytes);
-                         o += bytesPerUnit)
-                    {
-                        bool zero = true;
-                        for (uint32_t k = 0; k < bytesPerUnit; k++)
-                            if (ldst[o + k]) { zero = false; break; }
-                        if (!zero)
-                            ++was;
-                    }
-                    g_mgEmptyWas = was;
-                }
-                if (bytesPerUnit == 8 || bytesPerUnit == 16)
-                {
-                    const uint32_t words = bytesPerUnit / 8;
-                    for (size_t o = 0; o + bytesPerUnit <= size_t(lDstBytes);
-                         o += bytesPerUnit)
-                    {
-                        uint64_t acc = 0, w;
-                        for (uint32_t k = 0; k < words; k++)
-                        {
-                            memcpy(&w, ldst + o + k * 8, 8);
-                            acc |= w;
-                        }
-                        if (acc)
-                            ++nonEmpty;
-                    }
-                }
-                else
-                {
-                    for (size_t o = 0; o + bytesPerUnit <= size_t(lDstBytes);
-                         o += bytesPerUnit)
-                    {
-                        bool zero = true;
-                        for (uint32_t k = 0; k < bytesPerUnit; k++)
-                            if (ldst[o + k]) { zero = false; break; }
-                        if (!zero)
-                            ++nonEmpty;
-                    }
-                }
-                if (mgVerifyEmpty)
-                {
-                    ++g_mgChecked;
-                    const size_t got = mgPoisonEmpty ? nonEmpty + 1 : nonEmpty;
-                    if (got != g_mgEmptyWas)
-                        ++g_mgDisagree;
-                }
-                if (nonEmpty * 2 < size_t(luW) * luH)
-                {
-                    Count("mip: PACKED TAIL REACHED — level mostly empty, chain ends here");
-                    pixels.resize(at);
-                    g_texDecMipChkNs += CycNow() - decMipChkT0;
-                    break;
-                }
-            }
-
-            // IS THIS LEVEL PLAUSIBLY THE SAME PICTURE, one octave down?
-            //
-            // The offset rule above was verified by hand against exactly TWO of
-            // hardware's chains. That is enough to believe it and not enough to ship it
-            // silently: a wrong offset serves a neighbouring texture's bytes as a mip
-            // level, and the symptom — a distant surface in the wrong colour — is
-            // indistinguishable from the defect this whole change is aimed at, so it
-            // would be invisible in exactly the measurement meant to judge it.
-            //
-            // The check is the same INVARIANT the layout was confirmed with (§6bq): a
-            // correct level holds the same average as the level above it, with fewer
-            // distinct colours. For DXT1/DXT5 the two RGB565 colour ENDPOINTS of each
-            // block are that average cheaply — the 2-bit indices are near-uniform noise
-            // and would swamp a plain byte mean, which is why this reads endpoints and
-            // not bytes. It REJECTS (see below); it began life as a counter, and the
-            // first thing it counted was a real defect.
-            if (t.format == xenos::kFmt_DXT1 || t.format == xenos::kFmt_DXT4_5)
-            {
-                const uint32_t blockBytes = (t.format == xenos::kFmt_DXT1) ? 8u : 16u;
-                const uint32_t endpointAt = (t.format == xenos::kFmt_DXT1) ? 0u : 8u;
-                auto endpointLuma = [&](const uint8_t* p, size_t bytes) {
-                    double sum = 0;
-                    size_t n = 0;
-                    for (size_t off = 0; off + blockBytes <= bytes; off += blockBytes)
-                        for (uint32_t e = 0; e < 2; e++)
-                        {
-                            const uint32_t c565 = p[off + endpointAt + e * 2] |
-                                                  (p[off + endpointAt + e * 2 + 1] << 8);
-                            sum += ((c565 >> 11) & 31) * (255.0 / 31) * 0.299 +
-                                   ((c565 >> 5) & 63) * (255.0 / 63) * 0.587 +
-                                   (c565 & 31) * (255.0 / 31) * 0.114;
-                            ++n;
-                        }
-                    return n ? sum / double(n) : -1.0;
-                };
-                static const bool mgVerify = EnvOn("CW_VK_VERIFY_MIP_GUARD");
-                static const bool mgPoison = EnvOn("CW_VK_VERIFY_MIP_GUARD_POISON");
-                if (prevLuma == -2.0)
-                {
-                    const size_t prevAt = copies.back().bufferOffset;
-                    prevLuma = endpointLuma(pixels.data() + prevAt, at - prevAt);
-                }
-                if (mgVerify)
-                {
-                    // The pre-part-77 computation, in full: walk the previous level again.
-                    const size_t prevAt = copies.back().bufferOffset;
-                    const double was = endpointLuma(pixels.data() + prevAt, at - prevAt);
-                    ++g_mgChecked;
-                    const double got = mgPoison ? prevLuma + 1.0 : prevLuma;
-                    if (got != was)
-                        ++g_mgDisagree;
-                }
-                const double prev = prevLuma;
-                const double cur = endpointLuma(ldst, size_t(lDstBytes));
-                prevLuma = cur;   // this level IS the next level's `prev`
-                if (prev >= 0 && cur >= 0 && std::fabs(prev - cur) > 32.0)
-                {
-                    // AND IT REJECTS, because the guard found real failures the moment
-                    // it ran: eight textures on the outdoor route whose level 1 reads
-                    // about a THIRD of its base's luma, every one of them a surface
-                    // whose level 1 is narrower than a tile. A consistent factor rather
-                    // than noise says we are reading a sparse scatter of a tightly
-                    // packed level at the wrong pitch — i.e. the accumulation rule does
-                    // not describe these shapes, exactly as `packedMips` warns. Binding
-                    // them anyway would paint distant small-textured surfaces too dark,
-                    // which is the defect class this change exists to fix.
-                    //
-                    // Dropping the level and stopping the chain is the conservative
-                    // answer: this texture keeps the levels that passed, and the ones
-                    // below are declined like any other packed tail.
-                    Count("mip: level REJECTED — diverges from the level above");
-                    static int left = 8;
-                    if (TakeOne(left))
-                        fprintf(stderr,
-                                "[vk] mip %08X %ux%u fmt=%u level %u: endpoint luma "
-                                "%.1f vs %.1f one level up — this level is probably not "
-                                "this texture, dropping it and the rest of the chain. "
-                                "chain=%08X off=%llu\n",
-                                t.address, t.width, t.height, t.format, level, cur, prev,
-                                t.mipAddress, (unsigned long long)chainOff);
-                    pixels.resize(at);
-                    g_texDecMipChkNs += CycNow() - decMipChkT0;
-                    break;
-                }
-            }
-            g_texDecMipChkNs += CycNow() - decMipChkT0;
-            VkBufferImageCopy c{};
-            c.bufferOffset = at;
-            c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1 };
-            c.imageExtent = { lw, lh, 1 };
-            copies.push_back(c);
-            levelCount = level + 1;
-            // The engagement evidence: a tail level that passed both guards and is
-            // in the upload. Without this the whole change is invisible in a log
-            // (gotcha 151 — and 308's alpha-test counter sat at zero for two parts
-            // because nobody could read a counter that did not exist).
-            if (isTail)
-                Count("mip: packed tail level TAKEN");
-            // Tail levels SHARE their tile, so the walk must not advance past it —
-            // advancing per level was exactly what made the pre-part-41 read land on
-            // empty blocks and end every chain at "PACKED TAIL REACHED".
-            if (!isTail)
-                chainOff += lFootprint;
-        }
-        Count(levelCount > 1 ? "mip: chain uploaded" : "mip: chain declared but no level taken");
-    }
-    else if (!noMips && layers == 1 && smallPacked && !t.mipAddress && t.mipMax >= 1)
-    {
-        // THE SMALL-PACKED CHAIN (part 59, the R6 gas-sign trace). A texture whose
-        // shorter dimension is <= 16 carries its WHOLE chain — base and mips — inside
-        // the one tile at `t.address`, with `mipAddr = 0`, so the `t.mipAddress` gate
-        // above skipped these chains entirely for the whole of phase 5. Every level is
-        // read from the base tile at PackedLevelOffset's position. 79 distinct
-        // textures in one R6 street frame are in this class; the sign's letters and
-        // disc far-LOD sheets are the worked examples (phase5-notes §6co).
-        //
-        // The mostly-empty and divergence guards of the unpacked walk are not
-        // repeated here: the layout is not an accumulation model that can drift —
-        // it was verified per-class against hardware bytes (69/70 informative chains
-        // consistent, see PackedLevelOffset), and a small-packed level never shares
-        // a tile with another texture's data the way an accumulated offset can.
-        uint32_t log2bpu = 0;
-        while ((1u << log2bpu) < bytesPerUnit)
-            ++log2bpu;
-        for (uint32_t level = 1; level <= t.mipMax && level < 16; level++)
-        {
-            const uint32_t lw = std::max(1u, t.width >> level);
-            const uint32_t lh = std::max(1u, t.height >> level);
-            if (lw < blockDim || lh < blockDim)
-            {
-                // Below one block the offset cannot be block-aligned; same decline
-                // as the unpacked tail's.
-                Count("mip: small-packed sub-block level — chain ends");
-                break;
-            }
-            uint32_t px = 0, py = 0;
-            if (!PackedLevelOffset(t.width, t.height, blockDim, level, px, py))
-            {
-                Count("mip: small-packed level claims UNPACKED — chain ends");
-                break;
-            }
-            const uint32_t luW = (lw + blockDim - 1) / blockDim;
-            const uint32_t luH = (lh + blockDim - 1) / blockDim;
-            const uint64_t lDstBytes = uint64_t(luW) * luH * bytesPerUnit;
-            const size_t at = pixels.size();
-            const uint64_t decMipT0 = CycNow();
-            pixels.resize(at + size_t(lDstBytes));
-            uint8_t* ldst = pixels.data() + at;
-            const uint8_t* lsrc = base + va;        // the SAME tile level 0 came from
-            for (uint32_t y = 0; y < luH; y++)
-                for (uint32_t x = 0; x < luW; x++)
-                {
-                    const uint64_t off =
-                        uint64_t(Tiled2DOffset(px + x, py + y, srcPitchUnits,
-                                               log2bpu)) * bytesPerUnit;
-                    if (off + bytesPerUnit > faceBytes)
-                        continue;
-                    CopySwapped(&ldst[(uint64_t(y) * luW + x) * bytesPerUnit],
-                                lsrc + off, bytesPerUnit, t.endian);
-                }
-            g_texDecMipNs += CycNow() - decMipT0;
-            VkBufferImageCopy c{};
-            c.bufferOffset = at;
-            c.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1 };
-            c.imageExtent = { lw, lh, 1 };
-            copies.push_back(c);
-            levelCount = level + 1;
-            Count("mip: small-packed level TAKEN");
+            w.mipBase = base + mipVa;
+            w.mipLimit = uint64_t(kPhysArenaEnd) - mipVa;
         }
     }
-    else if (!noMips && layers == 6 && t.mipMax >= 1)
+    DecodeTextureCore(w);
+    if (w.decodeFailed)
     {
-        // A cube map's chain is six chains, and the face stride for the mip levels is a
-        // second model on top of the one the base level already assumes. Not attempted,
-        // and counted so the omission is a number rather than a silence.
-        Count("mip: CUBE chain not uploaded");
-    }
-
-    if (g_texCensus)
-    {
-        TexSource& s = g_texSources.FindOrInsert(t.address & 0x1FFFFFFF);
-        s.width = t.width;
-        s.height = t.height;
-        s.format = t.format;
-        s.uploads++;
-        s.src = base + va;   // the whole source, i.e. all six faces for a cube map
-        s.srcBytes = srcBytes;
-        bool allZero = true;
-        for (uint8_t b : pixels)
-            if (b)
-            {
-                allZero = false;
-                break;
-            }
-        if (allZero)
-            s.zeroUploads++;
-    }
-
-    // CW_VK_MIP_TINT=1 — replace every uploaded chain level's blocks with a solid
-    // colour code (L1 red, L2 green, L3 blue, L4 yellow, L5 magenta, L6 cyan, deeper
-    // white), level 0 untouched. The picture then names the mip level every surface
-    // samples, which no amount of reasoning about gradients can (part 44: data
-    // verified correct at every level, all bias fields zero on both platforms, and
-    // the flat-at-range class still there — the next fact needed is WHICH level the
-    // flat wall actually reads). Diagnostic arm only; DXT1/DXT5 formats only, others
-    // left untinted and counted.
-    static const bool mipTint = EnvOn("CW_VK_MIP_TINT");
-    if (mipTint && (t.format == xenos::kFmt_DXT1 || t.format == xenos::kFmt_DXT4_5))
-    {
-        static const uint16_t kC565[7] = { 0xF800, 0x07E0, 0x001F, 0xFFE0,
-                                           0xF81F, 0x07FF, 0xFFFF };
-        for (size_t ci = 1; ci < copies.size(); ci++)
-        {
-            const VkBufferImageCopy& c = copies[ci];
-            if (c.imageSubresource.mipLevel == 0)
-                continue;
-            const uint16_t col =
-                kC565[std::min<uint32_t>(c.imageSubresource.mipLevel - 1, 6)];
-            const uint32_t luW2 = (c.imageExtent.width + blockDim - 1) / blockDim;
-            const uint32_t luH2 = (c.imageExtent.height + blockDim - 1) / blockDim;
-            const uint64_t bytes = uint64_t(luW2) * luH2 * bytesPerUnit;
-            if (c.bufferOffset + bytes > pixels.size())
-                continue;
-            uint8_t* p = pixels.data() + c.bufferOffset;
-            for (uint64_t o = 0; o + bytesPerUnit <= bytes; o += bytesPerUnit)
-            {
-                uint8_t* b = p + o;
-                if (bytesPerUnit == 16)
-                {
-                    b[0] = b[1] = 0xFF;                  // solid alpha
-                    memset(b + 2, 0, 6);
-                    b += 8;
-                }
-                b[0] = uint8_t(col & 0xFF);
-                b[1] = uint8_t(col >> 8);
-                b[2] = uint8_t(col & 0xFF);
-                b[3] = uint8_t(col >> 8);
-                memset(b + 4, 0, 4);                     // indices -> colour 0
-            }
-        }
-        Count("texture: mip levels TINTED (CW_VK_MIP_TINT)");
-    }
-
-    // CW_VK_TEX_DUMP=<dir> plus CW_VK_TEX_DUMP_ADDR=<hex[,hex]> — write the UNTILED
-    // bytes of those textures out, once per upload: a greyscale PGM for an 8-bit
-    // texture, and a raw .bin of the block payload for everything else.
-    //
-    // It is the only way to separate "our untiling scrambled this texture" from "the
-    // texture is fine and the draw samples it wrong", and those are different
-    // subsystems. A font atlas is the ideal subject: a human can tell a sheet of
-    // glyphs from a sheet of noise instantly, which no aggregate over it can.
-    //
-    // THE .bin PATH IS PART 40's, AND THE GAP IT CLOSES IS WHY IT IS WORTH A COMMENT.
-    // For its whole life this instrument was gated on `bytesPerUnit == 1`, i.e. it could
-    // only ever dump an 8-bit texture — and this title is DXT almost everywhere (of the
-    // 23-frame outdoor census, every foliage, building and character texture is fmt 18 or
-    // 20). So the one instrument whose stated purpose is "did our untiling scramble this"
-    // was blind to the formats that carry the picture, and part 39 answered a tree
-    // question by INFERENCE from a screenshot because of it. The block payload is
-    // untiled and endian-swapped by the loop above exactly as the sampler will see it,
-    // which is what makes the dump decodable offline by tools/tex_decode.py with neither
-    // --tiled nor --swap16 — those two are for raw guest memory, and this is not that.
-    static const char* texDumpDir = Env("CW_VK_TEX_DUMP");
-    static const char* texDumpAddr = Env("CW_VK_TEX_DUMP_ADDR");
-    // Formatted here rather than at the top of the function: this is the one call site
-    // that needs it and it is behind the instrument's own gate, so a run without
-    // CW_VK_TEX_DUMP does not format a string per fetch.
-    char dumpAddrHex[16] = {};
-    if (texDumpDir && texDumpAddr)
-        snprintf(dumpAddrHex, sizeof dumpAddrHex, "%08X", t.address);
-    if (texDumpDir && (!texDumpAddr || strstr(texDumpAddr, dumpAddrHex)))
-    {
-        // ONE FILE PER FACE for a cube map, named by face index. A cube written as one
-        // tall strip would be unreadable exactly where it matters — the question a dump
-        // of a cube answers is "is face 3 the same sky as face 2, or is it face 2 shifted
-        // by the slice stride", and that needs six pictures side by side.
-        //
-        // The name carries the TEXEL extent and the format for a .bin, because that is
-        // what a decoder needs and neither is recoverable from the byte count alone: a
-        // 16 KB DXT5 payload is 256x64 or 128x128 or 512x16, and guessing wrong produces
-        // a plausible picture of the wrong thing (gotcha 302's failure mode exactly).
-        // The PGM keeps the UNIT extent it always had, since that is its own geometry.
-        for (uint32_t face = 0; face < layers; face++)
-        {
-            char path[512];
-            const char* faceSuffix = (layers == 6) ? "_face" : "";
-            char faceNum[16] = {};
-            if (layers == 6)
-                snprintf(faceNum, sizeof faceNum, "%u", face);
-            if (bytesPerUnit == 1)
-                snprintf(path, sizeof path, "%s/tex_%08X_%ux%u%s%s.pgm", texDumpDir,
-                         t.address, unitW, unitH, faceSuffix, faceNum);
-            else
-                snprintf(path, sizeof path, "%s/tex_%08X_%ux%u_fmt%u%s%s.bin", texDumpDir,
-                         t.address, t.width, t.height, t.format, faceSuffix, faceNum);
-            // LEVEL 0 ONLY, and bounded. `pixels` grew a mip chain in part 39, so the
-            // face stride no longer spans the buffer and an unbounded write here would
-            // spill the chain into the file — a dump that decodes as a texture with
-            // garbage past the first level, which is exactly the kind of artifact this
-            // instrument exists to rule out rather than create.
-            const uint64_t at = uint64_t(face) * faceDstBytes;
-            const uint64_t n = (at + faceDstBytes <= pixels.size())
-                                   ? faceDstBytes
-                                   : (at < pixels.size() ? pixels.size() - at : 0);
-            if (FILE* f = n ? fopen(path, "wb") : nullptr)
-            {
-                if (bytesPerUnit == 1)
-                    fprintf(f, "P5\n%u %u\n255\n", unitW, unitH);
-                fwrite(pixels.data() + at, 1, size_t(n), f);
-                fclose(f);
-            }
-        }
-        Count("texture: dumped for CW_VK_TEX_DUMP");
-        // Part 44: ALSO write each uploaded chain level, one file per level, named
-        // with its own texel extent. The flat-at-range hunt needs to see the bytes
-        // the SAMPLER sees at each level — the guest chain was verified correct for
-        // every texture checked, so the remaining data suspect is this staging
-        // buffer, and only a dump of it can clear (or convict) the upload.
-        for (size_t ci = 1; ci < copies.size(); ci++)
-        {
-            const VkBufferImageCopy& c = copies[ci];
-            if (c.imageSubresource.baseArrayLayer != 0 || c.imageSubresource.mipLevel == 0)
-                continue;
-            const uint32_t lw = c.imageExtent.width, lh = c.imageExtent.height;
-            const uint32_t luW2 = (lw + blockDim - 1) / blockDim;
-            const uint32_t luH2 = (lh + blockDim - 1) / blockDim;
-            const uint64_t bytes = uint64_t(luW2) * luH2 * bytesPerUnit;
-            if (c.bufferOffset + bytes > pixels.size())
-                continue;
-            char path[512];
-            snprintf(path, sizeof path, "%s/tex_%08X_L%u_%ux%u_fmt%u.bin", texDumpDir,
-                     t.address, c.imageSubresource.mipLevel, lw, lh, t.format);
-            if (FILE* f = fopen(path, "wb"))
-            {
-                fwrite(pixels.data() + c.bufferOffset, 1, size_t(bytes), f);
-                fclose(f);
-            }
-        }
-    }
-
-    // The refresh arm: same image, same slot, new pixels. No allocation, so it can run
-    // every fetch without exhausting the bindless heap.
-    if (refresh && cached)
-    {
-        // Re-stamp the guard from the bytes we have just read, or a revalidating run
-        // re-uploads this texture on every single fetch for the rest of the run —
-        // which would read as "the fix is ruinously slow" when what is slow is the
-        // instrument never being satisfied.
-        cached->va = va;
-        cached->srcBytes = srcBytes;
-        const uint64_t decGuardT0 = CycNow();
-        cached->guard = TextureGuard(base + va, size_t(srcBytes), nullptr);
-        g_texDecGuardNs += CycNow() - decGuardT0;
-        // Re-stamped: this IS a validation, freshly computed. Without it a refresh under
-        // CW_VK_TEX_REFRESH_ALL — which bypasses the guard block entirely — would leave
-        // guardFrame at an older frame and cost the next fetch a redundant hash.
-        cached->guardFrame = R->frame + 1;
-        ++g_texGuardStats.reuploaded;
-        if (pixels.size() <= StagingUsableBytes())
-        {
-            Image& img = cached->image;
-            // A REFRESH WRITES EVERY LEVEL THE IMAGE HAS, not just the base. The cached
-            // image was built with whatever level count its first upload could locate,
-            // and a re-upload that refilled level 0 alone would leave the levels below
-            // it holding the bytes the recycled address used to carry — which is
-            // precisely the stale-texture class part 38 closed, reintroduced one mip
-            // down where nothing close up would ever show it.
-            std::vector<VkBufferImageCopy> use(
-                copies.begin(),
-                copies.begin() + std::min<size_t>(copies.size(), img.levels));
-            const uint64_t at = StagingReserve(pixels.size());
-            memcpy(R->staging.mapped + at, pixels.data(), pixels.size());
-            if (g_texNoBatch)
-            {
-                RunImmediate([&](VkCommandBuffer cb) {
-                    Barrier(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            VK_IMAGE_ASPECT_COLOR_BIT);
-                    for (VkBufferImageCopy& c : use)
-                        c.bufferOffset += at;
-                    vkCmdCopyBufferToImage(cb, R->staging.buffer, img.image,
-                                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                           uint32_t(use.size()), use.data());
-                    Barrier(cb, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            VK_IMAGE_ASPECT_COLOR_BIT);
-                });
-                g_stagingCursor = g_texSlots[g_texSlot].base;
-            }
-            else
-            {
-                TexUploadJob j;
-                j.image = img.image;
-                j.format = img.format;
-                j.levels = img.levels;
-                j.layers = img.layers;
-                j.oldLayout = img.layout;
-                j.copies = use;
-                for (VkBufferImageCopy& c : j.copies)
-                    c.bufferOffset += at;
-                g_texBatch.push_back(std::move(j));
-                // The post-flush truth, written now because the cache entry may MOVE
-                // before the flush runs (FlatCache::Insert rehashes).
-                img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            }
-            Count("texture: refreshed in place (CW_VK_TEX_REFRESH)");
-        }
-        return cached->slot;
-    }
-
-    // Set 2 has its own array of TextureCube views and therefore its own slot space; the
-    // two counters are never interchangeable, because a slot number is only meaningful
-    // against the heap it was allocated from.
-    const bool isCube = layers == 6;
-    uint32_t& nextSlot = isCube ? R->nextCubeSlot : R->nextTextureSlot;
-    uint32_t useSlot;
-    if (nextSlot < g_maxDescriptors)
-    {
-        useSlot = nextSlot++;
-    }
-    else
-    {
-        // Heap full: recycle the least-recently-used slot instead of serving white.
-        useSlot = g_texLruOff ? UINT32_MAX : ReclaimTextureSlot(isCube);
-        if (useSlot == UINT32_MAX)
-        {
-            Count(isCube ? "texture: CUBE bindless heap full"
-                         : "texture: bindless heap full");
-            return 0;
-        }
-        Count(isCube ? "texture: CUBE slot recycled (LRU)"
-                     : "texture: slot recycled (LRU)");
-    }
-
-    TextureEntry entry;
-    entry.key = key;
-    entry.slot = useSlot;
-    entry.lastUsedFrame = R->frame;
-    entry.layers = layers;
-    // The content this image is about to be built from, alongside the descriptor it is
-    // keyed on. See TextureEntry for why the cache needs both.
-    entry.va = va;
-    entry.srcBytes = srcBytes;
-    const uint64_t decGuardT0 = CycNow();
-    entry.guard = TextureGuard(base + va, size_t(srcBytes), nullptr);
-    g_texDecGuardNs += CycNow() - decGuardT0;
-    // ...and that guard IS this frame's validation. A texture uploaded during a frame is
-    // fetched again by later draws of the same frame, and without this stamp the very
-    // first of those re-hashes bytes that were read a few microseconds ago. Same `frame +
-    // 1` convention as the check.
-    entry.guardFrame = R->frame + 1;
-    // A COUNTER, NOT A REPAIR. An upload whose every texel is zero is this runtime
-    // saying out loud that it had nothing to give, and one of those (0364B000, a 16x16
-    // DXT1) is drawn over the save-slot thumbnails on the new-game screen as three
-    // opaque black boxes. The obvious repair — treat it as provisional and re-upload
-    // until the guest fills it — was built and MEASURED, and it fires zero times:
-    // none of this boot's 58 all-black uploads ever becomes non-zero at its own texels.
-    // See docs/phase5-notes.md 6aa; the counter stays because it is what named the
-    // texture.
-    {
-        const uint64_t decScanT0 = CycNow();
-        bool allZero = true;
-        for (uint8_t b : pixels)
-            if (b)
-            {
-                allZero = false;
-                break;
-            }
-        // AND UNIFORM, WHICH IS NOT THE SAME QUESTION AND HAD NO COUNTER.
-        //
-        // Part 26 chased a flat (180,180,180) ground for a session with a counter that
-        // could only see BLACK uploads. A texture that decodes to one constant colour —
-        // white, grey, anything — is exactly as broken as one that decodes to zero, and it
-        // produces precisely the symptom being chased: a large surface lit correctly,
-        // shadowed correctly, and carrying no detail at all. Uniformity is tested on the
-        // payload as uploaded, which works for the compressed formats too: a DXT1 image
-        // whose every 8-byte block is identical IS a single-colour image.
-        bool uniform = !pixels.empty();
-        for (size_t i = 8; uniform && i < pixels.size(); i++)
-            if (pixels[i] != pixels[i % 8])
-                uniform = false;
-        g_texDecScanNs += CycNow() - decScanT0;
-        if (uniform && !allZero)
-        {
-            Count("texture: uploaded a SINGLE REPEATED BLOCK — one flat colour");
-            static int left = 12;
-            if (TakeOne(left))
-                fprintf(stderr,
-                        "[vk] texture %08X %ux%u fmt=%u uploaded UNIFORM: every block is "
-                        "%02X%02X%02X%02X%02X%02X%02X%02X — this surface can only render "
-                        "one flat colour\n",
-                        t.address, t.width, t.height, t.format, pixels[0], pixels[1],
-                        pixels[2], pixels[3], pixels[4], pixels[5], pixels[6], pixels[7]);
-        }
-        if (allZero)
-        {
-            Count("texture: uploaded entirely BLACK (the guest has not written it)");
-            // A BLACK CUBE MAP IS ITS OWN CASE, and it gets its own line with its address.
-            // The aggregate above sits at ~250 in a long run, so a cube joining it moves a
-            // number nobody would notice — and a black cube map is a whole surface class
-            // losing its reflection, not one 16x16 icon. `01330000` (4x4) is one:
-            // `uploaded BLACK, guest memory is NON-ZERO NOW`, i.e. the texture arrived
-            // after our single upload and the fetch-constant cache froze it black.
-            if (layers == 6)
-                fprintf(stderr,
-                        "[vk] cube %08X %ux%u fmt=%u uploaded ENTIRELY BLACK — every "
-                        "reflection sampling it is dead\n",
-                        t.address, t.width, t.height, t.format);
-        }
-    }
-    // Six array layers plus CUBE_COMPATIBLE, viewed as a VK_IMAGE_VIEW_TYPE_CUBE, which
-    // is what set 2's `TextureCube[]` binding requires — a 2D-array view in that heap is
-    // a validation error, not a wrong picture. Vulkan's layer order is +X,-X,+Y,-Y,+Z,-Z
-    // and so is D3D's, so the guest's face order carries across untouched.
-    const uint64_t decImageT0 = CycNow();
-    // POOLED (part 77): the last argument. A guest texture's image is never destroyed
-    // while the process runs — see the ImgBlock comment — and one `vkAllocateMemory` per
-    // texture was 350.6 ms of this route's 496.1 ms decode.
-    if (!CreateImage(entry.image, t.width, t.height, format,
-                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                     VK_IMAGE_ASPECT_COLOR_BIT,
-                     isCube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, layers, 1,
-                     noSwizzle ? VkComponentMapping{} : XenosSwizzle(t.swizzle),
-                     levelCount, /*poolMemory=*/true))
-    {
-        Count("texture: image creation failed");
-        --nextSlot;
+        FlushDecodeWork(w);
         return 0;
     }
-    NameImage(entry.image, "texture %08X %ux%u fmt=%u %s slot %u", t.address, t.width,
-              t.height, t.format, isCube ? "CUBE" : "2D", entry.slot);
-    g_texDecImageNs += CycNow() - decImageT0;
-
-    // Stage through the upload buffer. Sized once at init; a texture larger than it
-    // is counted and dropped rather than silently truncated.
-    if (pixels.size() > StagingUsableBytes())
-    {
-        Count(isCube ? "texture: CUBE larger than the staging buffer"
-                     : "texture: larger than the staging buffer");
-        --nextSlot;
-        return 0;
-    }
-    ++R->guestTexturesThisPass;
-    // OPEN ITEM 0w's real measurement. The staging memcpy and the RunImmediate below are
-    // the cost; the clock spans both because RunImmediate submits and waits on a fence and
-    // a count of uploads cannot see a stall there at all.
-    ++g_texRealUploads;
-    g_texUploadBytes += pixels.size();
-    if (pixels.size() > g_texUploadMaxBytes)
-        g_texUploadMaxBytes = pixels.size();
-    const uint64_t texT0 = CycNow();
-    g_texDecodeNs += texT0 - texDecodeT0;
-    // The reserve may FLUSH, and that flush is staging-and-submit work, so it belongs
-    // inside this clock and not inside the decode's.
-    const uint64_t at = StagingReserve(pixels.size());
-    memcpy(R->staging.mapped + at, pixels.data(), pixels.size());
-    // One region per mip level, and the base level's region names all six faces of a cube:
-    // the staging buffer holds them tightly packed and in order, which is exactly what a
-    // multi-layer copy expects. The offsets are relative to `pixels`, so the arena's own
-    // offset is added to each.
-    for (VkBufferImageCopy& c : copies)
-        c.bufferOffset += at;
-
-    if (g_texNoBatch)
-    {
-        RunImmediate([&](VkCommandBuffer cb) {
-            Barrier(cb, entry.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    VK_IMAGE_ASPECT_COLOR_BIT);
-            vkCmdCopyBufferToImage(cb, R->staging.buffer, entry.image.image,
-                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                                   uint32_t(copies.size()), copies.data());
-            Barrier(cb, entry.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_IMAGE_ASPECT_COLOR_BIT);
-        });
-        g_stagingCursor = g_texSlots[g_texSlot].base;
-    }
-    else
-    {
-        TexUploadJob j;
-        j.image = entry.image.image;
-        j.format = entry.image.format;
-        j.levels = entry.image.levels;
-        j.layers = entry.image.layers;
-        j.oldLayout = entry.image.layout;
-        j.copies = copies;
-        g_texBatch.push_back(std::move(j));
-        // See the TexUploadJob comment: the entry is about to be COPIED into the cache and
-        // the cache can move it, so the layout it will be in after the flush is written
-        // here rather than by a Barrier at flush time.
-        entry.image.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    }
-
-    g_texUploadNs += CycNow() - texT0;
-
-    VkDescriptorImageInfo ii{};
-    ii.imageView = entry.image.view;
-    ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-    w.dstSet = R->sets[isCube ? 2 : 0];
-    w.dstBinding = 0;
-    w.dstArrayElement = entry.slot;
-    w.descriptorCount = 1;
-    w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    w.pImageInfo = &ii;
-    {
-        PDC_SCOPE(descWriteNs);
-        if (g_pardrawCensus)
-            ++g_pdc.descWrites;
-        vkUpdateDescriptorSets(R->device, 1, &w, 0, nullptr);
-    }
-
-    const uint32_t slot = entry.slot;
-    TexInsert(key, std::move(entry));
-    if (isCube)
-    {
-        Count("texture: CUBE MAP uploaded (six faces)");
-        static int left = 8;
-        if (TakeOne(left))
-            fprintf(stderr,
-                    "[vk] cube %08X %ux%u fmt=%u tiled=%u pitchBlk=%u faceBytes=%llu "
-                    "-> set 2 slot %u\n",
-                    t.address, t.width, t.height, t.format, t.tiled ? 1u : 0u,
-                    t.pitchBlocks, (unsigned long long)faceBytes, slot);
-    }
-    else
-        Count("texture: uploaded");
-    return slot;
+    const uint32_t outSlot = FinishDecodedTexture(w, base, refresh, cached);
+    if (outEntry && outSlot)
+        *outEntry = TexFind(key);
+    return outSlot;
 }
 
 // ===================================================================================
@@ -12896,13 +14860,12 @@ VkPipeline GetPipeline(const PipelineKey& key, const ShaderMeta& vs, const Shade
     }
     if (g_pardrawCensus)
         ++g_pdc.pipeFinds;
-    auto it = R->pipelines.find(key);
-    if (it != R->pipelines.end())
+    if (VkPipeline* found = R->pipelines.find(key))
     {
         R->lastPipelineKey = key;
-        R->lastPipeline = it->second;
+        R->lastPipeline = *found;
         R->lastPipelineValid = true;
-        return it->second;
+        return *found;
     }
 
     // THE ASYNC PATH (part 98). A pending key touches NEITHER the pipelines map NOR the
@@ -12912,13 +14875,12 @@ VkPipeline GetPipeline(const PipelineKey& key, const ShaderMeta& vs, const Shade
     {
         if (pipelinejit::Drain())
         {
-            auto hit = R->pipelines.find(key);
-            if (hit != R->pipelines.end())
+            if (VkPipeline* hit = R->pipelines.find(key))
             {
                 R->lastPipelineKey = key;
-                R->lastPipeline = hit->second;
+                R->lastPipeline = *hit;
                 R->lastPipelineValid = true;
-                return hit->second;
+                return *hit;
             }
         }
         if (pipelinejit::pending.count(key))
@@ -13369,11 +15331,208 @@ uint32_t g_prCbUsed[kMaxFramesInFlight][kPrMaxRecorders] = {};
 std::vector<std::unique_ptr<ParRecChunk>> g_prChunkPool[kMaxFramesInFlight];
 uint32_t g_prChunkUsed[kMaxFramesInFlight] = {};
 
+// ===================================================================================
+// THE FRAME COMMAND BUFFER'S RESET, OFF `cw-draw` (Case Zero 3a2fe71)
+// ===================================================================================
+// WHY. `BeginFrame` used to reset the slot's command buffer, and the parallel-record
+// pools of that slot, inline. Under MoltenVK a reset is not a pointer bump: it walks the
+// ~10k commands the frame recorded and returns each to its pool's per-type free list
+// (`MVKCommandBuffer::reset` -> `MVKCmd*::getTypePool`). In Case Zero, whose crowd draws
+// 10,000 times, it was 4.5% of the draw thread and moving it saved 0.24 ms a frame. This
+// game's crowd draws about 3,500 times, so expect less.
+//
+// THE CHANGE. After a slot's submit, the slot is POSTED to `cw-cbreset`. That thread
+// waits for the slot's fence (the GPU is done with it) and does the reset, so the buffer
+// is usually clean when `BeginFrame` reaches it. How early depends on the frames in flight:
+// up to two frames with three slots, one with two. With one slot there is no slack, and
+// `cw-draw` often resets inline or waits for the helper.
+//
+// OWNERSHIP, one atomic per slot. Both ways out of Posted are a CAS, so exactly one thread
+// ever resets a given submit's buffers; every other transition is a plain store by the
+// thread that owns the slot at that moment:
+//     kCbIdle    nothing posted (first use, CW_VK_NO_SUBMIT, or the control arm)
+//     kCbPosted  submitted and queued for the helper; nobody owns it yet
+//     kCbBusy    the helper claimed it and is waiting on the fence / resetting
+//     kCbDone    reset and clean
+// `BeginFrame` (on `cw-draw`): Done -> skip. Posted -> claim it itself and reset inline
+// (counted: the helper had not got to it). Busy -> wait for Done (counted); `cw-draw` has
+// already watched this fence signal at the swap, so the helper's wait returns at once and
+// the wait is only the reset itself. That last rule is also what keeps the fence legal:
+// `vkResetFences` needs external synchronization, and the next reset of this fence is at
+// this slot's next submit, after `BeginFrame` has seen the helper finish with it.
+//
+// POOLS. Vulkan requires the POOL to be externally synchronized for a reset, and
+// MoltenVK's command type pools live on the pool, so each frame slot's command buffer
+// now comes from a pool of its own (`R->framePool[slot]`), used by nothing else. The
+// parallel-record pools were already one per slot and recorder. Immediate submits
+// and texture upload slots stay on `R->cmdPool`, untouched.
+//
+// CW_VK_NO_ASYNC_CB_RESET=1 is the control arm: nothing is posted and `BeginFrame` resets
+// inline exactly as before, still from the per-slot pools, so the arm isolates the thread
+// and not the pool split. CW_VK_SHARED_FRAME_POOL=1 puts the frame buffers back on
+// `R->cmdPool` (it implies the control arm, since a helper reset would then race).
+enum : uint32_t { kCbIdle = 0, kCbPosted = 1, kCbBusy = 2, kCbDone = 3 };
+std::atomic<uint32_t> g_cbState[kMaxFramesInFlight] = {};
+
+bool CbReset_SharedPool()
+{
+    static const bool on = EnvOn("CW_VK_SHARED_FRAME_POOL");
+    return on;
+}
+
+bool CbReset_Async()
+{
+    static const bool on = !EnvOn("CW_VK_NO_ASYNC_CB_RESET") && !CbReset_SharedPool();
+    return on;
+}
+
+// The reset itself, identical whichever thread runs it: the slot's frame buffer and its
+// parallel-record pools (`g_prCbUsed` is cw-draw's bookkeeping and stays in BeginFrame).
+void CbReset_Do(uint32_t slot)
+{
+    vkResetCommandBuffer(R->frames[slot].cmd, 0);
+    for (uint32_t rec = 0; rec < kPrMaxRecorders; ++rec)
+        if (g_prPools[slot][rec])
+            vkResetCommandPool(R->device, g_prPools[slot][rec], 0);
+}
+
+std::mutex g_cbMx;
+std::condition_variable g_cbCv;       // the helper sleeps on it for posts
+std::condition_variable g_cbDoneCv;   // cw-draw sleeps on it for a Busy slot
+std::deque<uint32_t> g_cbQueue;
+
+void CbReset_Worker()
+{
+    ThreadBudget_NameSelf("cw-cbreset");
+    for (;;)
+    {
+        uint32_t slot;
+        {
+            std::unique_lock<std::mutex> lk(g_cbMx);
+            g_cbCv.wait(lk, [] { return !g_cbQueue.empty(); });
+            slot = g_cbQueue.front();
+            g_cbQueue.pop_front();
+        }
+        uint32_t expect = kCbPosted;
+        if (!g_cbState[slot].compare_exchange_strong(expect, kCbBusy,
+                                                     std::memory_order_acq_rel))
+            continue;   // cw-draw reached BeginFrame first and reset it inline
+        // A failed wait (device lost) must not reset a buffer the GPU may still hold:
+        // hand the slot back as Posted, so BeginFrame claims it and resets it after its
+        // own fence wait at the swap, exactly as before this thread existed.
+        if (vkWaitForFences(R->device, 1, &R->frames[slot].fence, VK_TRUE, UINT64_MAX) !=
+            VK_SUCCESS)
+        {
+            {
+                std::lock_guard<std::mutex> lk(g_cbMx);
+                g_cbState[slot].store(kCbPosted, std::memory_order_release);
+            }
+            g_cbDoneCv.notify_all();
+            continue;
+        }
+        CbReset_Do(slot);
+        {
+            std::lock_guard<std::mutex> lk(g_cbMx);
+            g_cbState[slot].store(kCbDone, std::memory_order_release);
+        }
+        g_cbDoneCv.notify_all();
+    }
+}
+
+// cw-draw, straight after a slot's vkQueueSubmit with that slot's fence.
+void CbReset_Post(uint32_t slot)
+{
+    if (!CbReset_Async())
+        return;
+    static std::once_flag started;
+    std::call_once(started, [] {
+        std::thread(CbReset_Worker).detach();
+        ThreadBudget_Note("cbreset", 1,
+                          "resets each frame slot's command buffers once its fence "
+                          "signals; blocked otherwise");
+    });
+    {
+        std::lock_guard<std::mutex> lk(g_cbMx);
+        g_cbState[slot].store(kCbPosted, std::memory_order_release);
+        g_cbQueue.push_back(slot);
+    }
+    g_cbCv.notify_one();
+}
+
+// cw-draw, in BeginFrame, after the swap has waited on this slot's fence. On return the
+// slot's buffers are reset and nobody else touches them until its next post.
+void CbReset_Prepare(uint32_t slot)
+{
+    bool waited = false;
+    for (;;)
+    {
+        uint32_t st = g_cbState[slot].load(std::memory_order_acquire);
+        if (st == kCbDone)
+        {
+            Count(waited ? "frame command buffer: waited for cw-cbreset to finish"
+                         : "frame command buffer: reset ahead on cw-cbreset");
+            break;
+        }
+        if (st == kCbPosted)
+        {
+            // Not claimed by the helper (or handed back after a failed fence wait):
+            // take it and reset inline. A lost CAS means the helper just took it.
+            if (!g_cbState[slot].compare_exchange_strong(st, kCbIdle,
+                                                         std::memory_order_acq_rel))
+                continue;
+            CbReset_Do(slot);
+            Count("frame command buffer: reset inline (helper had not claimed it)");
+            break;
+        }
+        if (st == kCbBusy)
+        {
+            // cw-draw already saw this fence signal at the swap, so this is only the
+            // reset itself.
+            std::unique_lock<std::mutex> lk(g_cbMx);
+            g_cbDoneCv.wait(lk, [slot] {
+                return g_cbState[slot].load(std::memory_order_acquire) != kCbBusy;
+            });
+            waited = true;
+            continue;
+        }
+        // Idle: nothing was posted for this slot.
+        CbReset_Do(slot);
+        Count(CbReset_Async() ? "frame command buffer: reset inline (nothing posted)"
+                              : "frame command buffer: reset inline (control arm)");
+        break;
+    }
+    g_cbState[slot].store(kCbIdle, std::memory_order_relaxed);
+}
+
 // The frame's chunk list and the worker protocol: the pump publishes at `queued`,
 // recorders claim by CAS on `claim`, completion is `done`. All reset at BeginFrame,
 // when no chunk can be outstanding (the previous submit waited for them all).
+//
+// NO CHUNK OUTSTANDING IS NOT NO WORKER LOOKING (Case Zero af6f8ec). A worker can be
+// between its two loads, or between them and its CAS, while BeginFrame resets. With bare
+// counts it could pair the new frame's claim (0) with the old frame's queued (1) and win
+// the CAS: it re-recorded a stale chunk, the new frame's own chunk counted as claimed and
+// done without being recorded, and its null command buffer went to vkQueueSubmit (in Case
+// Zero, a crash in MoltenVK at address 0xC). On arm64 the two reset stores can be SEEN in
+// either order, so this needs no long preemption; x86 keeps the order and leaves only the
+// preempted worker.
+// So `queued` and `claim` carry the frame's epoch in their high half: counts are compared
+// only within one epoch, and a CAS from an older frame fails on the epoch.
 ParRecChunk* g_prList[kPrMaxChunks];
-std::atomic<uint32_t> g_prQueued{ 0 }, g_prClaim{ 0 }, g_prDone{ 0 };
+std::atomic<uint64_t> g_prQueued{ 0 }, g_prClaim{ 0 };
+std::atomic<uint32_t> g_prDone{ 0 };
+uint32_t g_prEpoch = 0;                      // cw-draw only
+std::atomic<uint64_t> g_prStaleClaims{ 0 };  // claims bare counts would have granted
+
+constexpr uint64_t ParRec_Tag(uint32_t epoch, uint32_t n) { return uint64_t(epoch) << 32 | n; }
+constexpr bool ParRec_Claimable(uint64_t claim, uint64_t queued)
+{
+    return (claim >> 32) == (queued >> 32) && uint32_t(claim) < uint32_t(queued);
+}
+static_assert(ParRec_Claimable(ParRec_Tag(7, 0), ParRec_Tag(7, 1)));
+static_assert(!ParRec_Claimable(ParRec_Tag(7, 1), ParRec_Tag(7, 1)));
+static_assert(!ParRec_Claimable(ParRec_Tag(8, 0), ParRec_Tag(7, 1)));   // the crash
+static_assert(!ParRec_Claimable(ParRec_Tag(7, 0), ParRec_Tag(8, 1)));
 
 // Engagement counters (gotcha 151: an arm with no counter cannot be shown to have
 // engaged) and the pump's one bill, the submit wait.
@@ -13385,8 +15544,8 @@ ParRecChunk g_prTailCounters;   // pump-tail replay skips, pump thread only
 
 bool ParRec_PendingChunks()
 {
-    return g_prClaim.load(std::memory_order_relaxed) <
-           g_prQueued.load(std::memory_order_acquire);
+    return ParRec_Claimable(g_prClaim.load(std::memory_order_relaxed),
+                            g_prQueued.load(std::memory_order_acquire));
 }
 
 VkCommandBuffer ParRec_AcquireCb(uint32_t slot, uint32_t rec)
@@ -13653,17 +15812,36 @@ void ParRec_RecordChunk(uint32_t rec, ParRecChunk* ch, uint32_t slot)
 // before its frame submits, but the stamp makes that true by construction).
 uint32_t g_prSlot = 0;
 
+// A claim the bare counts would have granted across BeginFrame's reset. Said once: the line
+// is the evidence that a machine meets the race the epoch closes, and by which path.
+void ParRec_NoteStale(const char* path, uint64_t claim, uint64_t other)
+{
+    if (g_prStaleClaims.fetch_add(1, std::memory_order_relaxed) == 0)
+        fprintf(stderr, "[vk] parallel record: refused a stale chunk claim (%s; chunk %u, "
+                        "epoch %u against %u)\n",
+                path, uint32_t(claim), uint32_t(claim >> 32), uint32_t(other >> 32));
+}
+
 void ParRec_WorkerDrain(uint32_t workerIdx)
 {
     for (;;)
     {
-        uint32_t c = g_prClaim.load(std::memory_order_relaxed);
-        const uint32_t q = g_prQueued.load(std::memory_order_acquire);
-        if (c >= q)
+        uint64_t c = g_prClaim.load(std::memory_order_relaxed);
+        const uint64_t q = g_prQueued.load(std::memory_order_acquire);
+        if (!ParRec_Claimable(c, q))
+        {
+            if ((c >> 32) != (q >> 32) && uint32_t(c) < uint32_t(q))
+                ParRec_NoteStale("the two loads straddled the reset", c, q);
             return;
+        }
+        const uint64_t seen = c;
         if (!g_prClaim.compare_exchange_weak(c, c + 1, std::memory_order_acq_rel))
+        {
+            if ((c >> 32) != (seen >> 32) && uint32_t(c) == uint32_t(seen))
+                ParRec_NoteStale("the reset came before the exchange", seen, c);
             continue;
-        ParRec_RecordChunk(workerIdx, g_prList[c], g_prSlot);
+        }
+        ParRec_RecordChunk(workerIdx, g_prList[uint32_t(c)], g_prSlot);
         g_prDone.fetch_add(1, std::memory_order_release);
     }
 }
@@ -13685,7 +15863,7 @@ void ParRec_Handoff()
 {
     if (R->capBuf.empty())
         return;
-    const uint32_t q = g_prQueued.load(std::memory_order_relaxed);
+    const uint32_t q = uint32_t(g_prQueued.load(std::memory_order_relaxed));
     if (q >= kPrMaxChunks || !GuardPoolWorkers() || !g_gp)
     {
         // No queue room or no pool: replay inline as a pump instance. Counted — a
@@ -13744,7 +15922,7 @@ void ParRec_Handoff()
     ch->state.store(1, std::memory_order_relaxed);
     ParRec_CutPumpSegment(ch);
     g_prList[q] = ch;
-    g_prQueued.store(q + 1, std::memory_order_release);
+    g_prQueued.store(ParRec_Tag(g_prEpoch, q + 1), std::memory_order_release);
     ++R->capPassInstances;
     // The empty lock section orders the store above with the workers' predicate
     // evaluation — without it a worker can check, miss the store, and sleep through
@@ -13808,18 +15986,19 @@ void ParRec_FlushTail()
 // never deadlock the frame, and the helped-chunk counter says how often it happened.
 void ParRec_WaitChunks()
 {
-    const uint32_t q = g_prQueued.load(std::memory_order_acquire);
+    const uint64_t queued = g_prQueued.load(std::memory_order_acquire);
+    const uint32_t q = uint32_t(queued);
     if (!q)
         return;
     const uint64_t t0 = NowNs();
     for (;;)
     {
-        uint32_t c = g_prClaim.load(std::memory_order_relaxed);
-        if (c >= q)
+        uint64_t c = g_prClaim.load(std::memory_order_relaxed);
+        if (!ParRec_Claimable(c, queued))
             break;
         if (!g_prClaim.compare_exchange_weak(c, c + 1, std::memory_order_acq_rel))
             continue;
-        ParRec_RecordChunk(kPrPumpRecorder, g_prList[c], g_prSlot);
+        ParRec_RecordChunk(kPrPumpRecorder, g_prList[uint32_t(c)], g_prSlot);
         g_prDone.fetch_add(1, std::memory_order_release);
         ++g_prPumpHelped;
     }
@@ -13895,7 +16074,9 @@ void BeginFrame()
 
     VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkResetCommandBuffer(R->cmd, 0);
+    // The reset of this slot's frame buffer AND its parallel-record pools: usually done
+    // already on `cw-cbreset`, inline otherwise (CbReset_Prepare).
+    CbReset_Prepare(R->frameSlot);
     vkBeginCommandBuffer(R->cmd, &bi);
     R->recording = true;
     R->rendering = false;
@@ -14071,13 +16252,13 @@ void BeginFrame()
         const uint32_t slot = R->frameSlot;
         for (uint32_t rec = 0; rec < kPrMaxRecorders; ++rec)
         {
-            if (g_prPools[slot][rec])
-                vkResetCommandPool(R->device, g_prPools[slot][rec], 0);
+            // The pool itself was reset at the top of BeginFrame (CbReset_Prepare).
             g_prCbUsed[slot][rec] = 0;
         }
         g_prChunkUsed[slot] = 0;
-        g_prQueued.store(0, std::memory_order_relaxed);
-        g_prClaim.store(0, std::memory_order_relaxed);
+        ++g_prEpoch;   // first, so nothing a stale worker holds can match (see g_prList)
+        g_prQueued.store(ParRec_Tag(g_prEpoch, 0), std::memory_order_relaxed);
+        g_prClaim.store(ParRec_Tag(g_prEpoch, 0), std::memory_order_relaxed);
         g_prDone.store(0, std::memory_order_relaxed);
         R->submitList.clear();
         R->prIdSeq.clear();
@@ -14417,6 +16598,10 @@ void SubmitFrame()
     // change that cannot alter a pixel when it is RIGHT, the only way to show the gate has
     // power is to build the version where it is wrong. `CW_VK_VALIDATION=1` names it:
     // sampling an image in the wrong layout is a VUID, not a subtle picture difference.
+    // Finish any texture decode jobs this frame queued on the workers before the batch
+    // flush: the images, descriptors and staging writes must be in place before the
+    // frame's command buffer is submitted below.
+    FinalizePendingTextures();
     static const bool batchBreak = EnvOn("CW_VK_TEX_BATCH_BREAK");
     if (!batchBreak)
     {
@@ -14445,15 +16630,51 @@ void SubmitFrame()
     // blit at the very end, so everything before it — the whole frame — may run before
     // the presentation engine has handed the image over. Waiting at TOP_OF_PIPE would
     // serialise the entire frame behind an acquire for no reason.
-    VkSemaphore waitSem = VK_NULL_HANDLE, signalSem = VK_NULL_HANDLE;
-    constexpr VkPipelineStageFlags kWaitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSemaphore waitSems[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkPipelineStageFlags waitStages[2] = { VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT };
+    uint32_t waitCount = 0;
+    VkSemaphore signalSem = VK_NULL_HANDLE;
     if (R->wantSwapchain && R->swap.acquired != UINT32_MAX)
     {
-        waitSem = R->swap.acquireSem[R->swap.acquireIndex];
+        waitSems[waitCount] = R->swap.acquireSem[R->swap.acquireIndex];
+        waitStages[waitCount] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        ++waitCount;
         signalSem = R->swap.renderSem[R->swap.acquired];
-        si.waitSemaphoreCount = 1;
-        si.pWaitSemaphores = &waitSem;
-        si.pWaitDstStageMask = &kWaitStage;
+    }
+    // If a dedicated texture transfer queue submitted copies since the last frame, wait
+    // for its latest timeline value before any graphics work reads those images.
+    VkTimelineSemaphoreSubmitInfo copyWait{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+    uint64_t copyWaitValue = 0;
+    if (R->copyQueueOn && R->texCopyValue > R->texCopyWaited)
+    {
+        copyWaitValue = R->texCopyValue;
+        waitSems[waitCount] = R->texCopyTimeline;
+        waitStages[waitCount] = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        ++waitCount;
+    }
+    uint64_t waitValues[2] = { 0, 0 };
+    uint64_t signalValue = 0;
+    if (copyWaitValue)
+    {
+        waitValues[waitCount - 1] = copyWaitValue;
+        copyWait.waitSemaphoreValueCount = waitCount;
+        copyWait.pWaitSemaphoreValues = waitValues;
+        if (signalSem)
+        {
+            copyWait.signalSemaphoreValueCount = 1;
+            copyWait.pSignalSemaphoreValues = &signalValue;
+        }
+        si.pNext = &copyWait;
+    }
+    if (waitCount)
+    {
+        si.waitSemaphoreCount = waitCount;
+        si.pWaitSemaphores = waitSems;
+        si.pWaitDstStageMask = waitStages;
+    }
+    if (signalSem)
+    {
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &signalSem;
     }
@@ -14461,7 +16682,10 @@ void SubmitFrame()
     ProfScope _c(&g_prof.submitCall);
     vkResetFences(R->device, 1, &fs.fence);
     vkQueueSubmit(R->queue, 1, &si, fs.fence);
+    if (copyWaitValue)
+        R->texCopyWaited = copyWaitValue;
     fs.inFlight = true;
+    CbReset_Post(R->frameSlot);
 }
 
 // ===================================================================================
@@ -14496,6 +16720,95 @@ void SubmitFrame()
 // `CW_VK_SWAPCHAIN_FIFO=1` selects it deliberately, as the arm for exactly that question.
 bool CreateSwapchain(uint32_t wantW, uint32_t wantH);
 
+// THE PRESENT-WAIT WAITER (Renderer::PresentWait). One thread, started at the first
+// present, waiting on each present id in order. A wait that times out (a minimised
+// window presents nothing to the display) or fails resets the interval chain rather than
+// reporting a gap that was not a frame.
+void PresentWait_Thread()
+{
+    auto& P = R->pw;
+    std::chrono::steady_clock::time_point last{};
+    bool haveLast = false;
+    for (;;)
+    {
+        std::unique_lock<std::mutex> lk(P.m);
+        P.cv.wait(lk, [&] { return !P.queue.empty(); });
+        const auto [swapchain, id, postNs] = P.queue.front();
+        P.queue.pop_front();
+        P.busy = true;
+        lk.unlock();
+        const VkResult rc = P.wait(R->device, swapchain, id, 100'000'000ull);   // 100 ms
+        const auto now = std::chrono::steady_clock::now();
+        lk.lock();
+        P.busy = false;
+        lk.unlock();
+        P.cv.notify_all();
+        if (rc == VK_SUCCESS)
+        {
+            ++P.completed;
+            const uint64_t nowNs = SteadyNs(now);
+            P.doneNs[id % 64].store(PresentPacing::ClockNowNs(R->pace.clock));
+            P.lastDoneNs.store(nowNs, std::memory_order_relaxed);
+            P.lastDoneId.store(id, std::memory_order_release);
+            const uint64_t waited = nowNs > postNs ? nowNs - postNs : 0;
+            P.latencySumNs.fetch_add(waited, std::memory_order_relaxed);
+            P.latencyCount.fetch_add(1, std::memory_order_relaxed);
+            if (waited > P.latencyMaxNs.load(std::memory_order_relaxed))
+                P.latencyMaxNs.store(waited, std::memory_order_relaxed);
+            if (haveLast)
+            {
+                const double ms =
+                    std::chrono::duration<double, std::milli>(now - last).count();
+                PacingGraph::AddSample(ms, PacingGraph::Source::Display);
+                PacingGraph::LogDisplay(id, ms);
+            }
+            last = now;
+            haveLast = true;
+        }
+        else
+        {
+            ++P.timeouts;
+            haveLast = false;
+            PacingGraph::LogDisplayReset(id);
+        }
+    }
+}
+
+// Hand a present's id to the waiter. Called right after vkQueuePresentKHR.
+void PresentWait_Post(VkSwapchainKHR swapchain, uint64_t id)
+{
+    auto& P = R->pw;
+    {
+        std::lock_guard<std::mutex> lk(P.m);
+        if (!P.started)
+        {
+            P.started = true;
+            std::thread(PresentWait_Thread).detach();
+        }
+        // A waiter that fell behind (a long stall) drops its oldest ids rather than
+        // reporting stale completions as fresh ones.
+        while (P.queue.size() >= 8)
+        {
+            P.queue.pop_front();
+            ++P.dropped;
+        }
+        P.queue.push_back({ swapchain, id, SteadyNs(std::chrono::steady_clock::now()) });
+    }
+    P.cv.notify_all();
+}
+
+// Empty the waiter's queue and wait until it is not inside a wait. Before any swapchain
+// is destroyed.
+void PresentWait_Drain()
+{
+    auto& P = R->pw;
+    if (!P.on)
+        return;
+    std::unique_lock<std::mutex> lk(P.m);
+    P.queue.clear();
+    P.cv.wait(lk, [&] { return !P.busy; });
+}
+
 void DestroySwapchainObjects()
 {
     for (VkSemaphore sem : R->swap.renderSem)
@@ -14506,9 +16819,22 @@ void DestroySwapchainObjects()
     R->swap.acquireSem.clear();
     R->swap.images.clear();
     R->swap.everPresented.clear();
+    // The present-wait waiter must not be inside vkWaitForPresentKHR on the swapchain
+    // being destroyed (the spec requires external synchronisation of the destroy).
+    PresentWait_Drain();
     if (R->swap.swapchain)
         vkDestroySwapchainKHR(R->device, R->swap.swapchain, nullptr);
     R->swap.swapchain = VK_NULL_HANDLE;
+    // The present-pacing chain belongs to THIS swapchain's display: a rebuild may be a
+    // move to another monitor (the built-in 120 Hz panel vs a 144 Hz external), so the
+    // refresh is read again and the grid re-anchored on the new swapchain's first
+    // measured present. Until then Pace_Target answers 0 ("as soon as possible").
+    R->pace.refreshNs = 0;
+    R->pace.lastActualNs = 0;
+    R->pace.sched.Reset();
+    R->pace.swapchainReady = false;
+    R->pace.outstanding = 0;
+    g_presentRefreshNs.store(0, std::memory_order_relaxed);
 }
 
 bool CreateSwapchain(uint32_t wantW, uint32_t wantH)
@@ -14592,8 +16918,13 @@ bool CreateSwapchain(uint32_t wantW, uint32_t wantH)
     // differently-spelled FIFO; ask for one more than the minimum and let the driver clamp.
     uint32_t images = std::max(caps.minImageCount + 1,
                                mode == VK_PRESENT_MODE_MAILBOX_KHR ? 3u : 2u);
+    // CW_VK_SWAP_IMAGES=N: measurement arm, how many images can queue for the display.
+    if (const char* n = Env("CW_VK_SWAP_IMAGES"))
+        images = std::max(caps.minImageCount, uint32_t(atoi(n)));
     if (caps.maxImageCount && images > caps.maxImageCount)
         images = caps.maxImageCount;
+    fprintf(stderr, "[vk] swapchain images: asked %u (surface min %u, max %u)\n", images,
+            caps.minImageCount, caps.maxImageCount);
 
     VkSwapchainKHR old = R->swap.swapchain;
     VkSwapchainCreateInfoKHR sci{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
@@ -14641,8 +16972,19 @@ bool CreateSwapchain(uint32_t wantW, uint32_t wantH)
     sci.presentMode = mode;
     sci.clipped = VK_TRUE;
     sci.oldSwapchain = old;
+    sci.flags |= Pace_SwapchainFlags();
     VkSwapchainKHR fresh = VK_NULL_HANDLE;
-    const VkResult rc = vkCreateSwapchainKHR(R->device, &sci, nullptr, &fresh);
+    VkResult rc = vkCreateSwapchainKHR(R->device, &sci, nullptr, &fresh);
+    if (rc != VK_SUCCESS && sci.flags)
+    {
+        // A driver that advertised present timing for this surface and then refused a
+        // swapchain asking for it: present without it for the run, and say so.
+        fprintf(stderr, "[pace] vkCreateSwapchainKHR refused the present-timing flag (%d) "
+                        "— present timing OFF for the run\n", int(rc));
+        R->pace.backend = Renderer::Pace::Backend::None;
+        sci.flags = 0;
+        rc = vkCreateSwapchainKHR(R->device, &sci, nullptr, &fresh);
+    }
     if (rc != VK_SUCCESS)
     {
         fprintf(stderr, "[vk] vkCreateSwapchainKHR failed (%d)\n", int(rc));
@@ -14661,6 +17003,7 @@ bool CreateSwapchain(uint32_t wantW, uint32_t wantH)
     R->swap.mode = mode;
     R->swap.width = extent.width;
     R->swap.height = extent.height;
+    Pace_SwapchainCreated(fresh);
 
     uint32_t got = 0;
     vkGetSwapchainImagesKHR(R->device, fresh, &got, nullptr);
@@ -14754,10 +17097,49 @@ void RecordSwapchainBlit(Image& source, uint32_t width, uint32_t height)
         Count("swap: drawable size not yet published, frame DROPPED");
         return;
     }
-    const bool sizeChanged =
+    bool sizeChanged =
         R->swap.swapchain && dw && dh &&
         (dw != R->swap.width || dh != R->swap.height);
-    if (!R->swap.swapchain || sizeChanged || R->swap.rebuildWanted)
+#if defined(__APPLE__)
+    // LET A MOVING WINDOW SETTLE (macOS). During a resize drag or the fullscreen Space
+    // animation the published size and the layer's currentExtent disagree: the window
+    // thread is inside SDL_SetWindowFullscreen and publishes nothing until it returns. The
+    // comparison above then held on every frame and the swapchain was rebuilt on every
+    // frame, each time waiting for the device to go idle (Case Zero: ~55 rebuilds a switch).
+    // A size-driven rebuild now waits until the drawable has held one size for 150 ms,
+    // and a retry against a trailing currentExtent goes at most every 100 ms; until then
+    // the existing swapchain keeps presenting (the compositor scales it for that moment).
+    // A first creation is never held; an explicit request (VSync, present mode) is held
+    // only while a size retry is pending, for at most the 100 ms spacing, and not lost.
+    bool hold = false;
+    {
+        static uint32_t seenW = 0, seenH = 0;
+        static uint64_t seenSinceNs = 0, lastSizeRebuildNs = 0;
+        const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (dw != seenW || dh != seenH)
+        {
+            seenW = dw;
+            seenH = dh;
+            seenSinceNs = nowNs;
+        }
+        const bool retrying = R->swap.mismatchRetries > 0;
+        const bool settled = nowNs - seenSinceNs >= 150'000'000ull;
+        const bool spaced = nowNs - lastSizeRebuildNs >= 100'000'000ull;
+        if (R->swap.swapchain && (sizeChanged || (R->swap.rebuildWanted && retrying)))
+        {
+            hold = !settled || !spaced;
+            if (hold)
+                Count("swap: rebuild held until the window settles (macOS)");
+            else
+                lastSizeRebuildNs = nowNs;
+        }
+    }
+    if (hold)
+        sizeChanged = false;
+#else
+    const bool hold = false;
+#endif
+    if (!R->swap.swapchain || ((sizeChanged || R->swap.rebuildWanted) && !hold))
     {
         if (sizeChanged)
             fprintf(stderr, "[vk] window drawable is now %ux%u, swapchain was %ux%u — "
@@ -14965,17 +17347,17 @@ void RecordSwapchainBlit(Image& source, uint32_t width, uint32_t height)
             oh && baseW && baseH)
         {
             const size_t bytes = size_t(ow) * oh * 4;
-            const double sc = double(R->swap.height) / double(baseH);
-            // Centered horizontally when the window is wider than the panel's 16:9
-            // logical frame (a 21:9 window, part 60): the height ratio alone would
-            // park a "centered" panel left of the window's center.
-            const double offX =
-                std::max(0.0, (double(R->swap.width) - double(baseW) * sc) / 2.0);
+            const HostOverlayMap at = Host_OverlayMap(R->swap.width, R->swap.height, baseW, baseH);
+            const double sc = at.scale;
+            // The panel's 16:9 logical frame is centered in the window both ways, whether
+            // the window is wider (21:9) or taller (16:10).
+            const double offX = at.offX, offY = at.offY;
             const int32_t dx0 = int32_t(std::max(0.0, offX + ox * sc));
-            const int32_t dy0 = int32_t(std::max(0.0, oy * sc));
+            const int32_t dy0 = int32_t(std::max(0.0, offY + oy * sc));
             const int32_t dx1 =
                 int32_t(std::min(double(R->swap.width), offX + (ox + ow) * sc));
-            const int32_t dy1 = int32_t(std::min(double(R->swap.height), (oy + oh) * sc));
+            const int32_t dy1 =
+                int32_t(std::min(double(R->swap.height), offY + (oy + oh) * sc));
             const bool fits = dx1 > dx0 && dy1 > dy0;
 
             if (fits && (!R->swap.overlay.image || R->swap.overlay.width != ow ||
@@ -15102,6 +17484,76 @@ void RecordSwapchainBlit(Image& source, uint32_t width, uint32_t height)
             R->swap.bgValid = false;
     }
 
+    // THE F6 PACING GRAPH (host/pacing_graph.h), top-left, at an integer scale of its
+    // 300x128 logical size (2x from 1080 lines). Opaque, so a buffer-to-image copy is the
+    // whole composite. Drawn before the XenonLive overlay, which may cover it.
+    if (PacingGraph::Visible())
+    {
+        const bool bgra = R->swap.format == VK_FORMAT_B8G8R8A8_UNORM ||
+                          R->swap.format == VK_FORMAT_B8G8R8A8_SRGB;
+        const bool rgba = R->swap.format == VK_FORMAT_R8G8B8A8_UNORM ||
+                          R->swap.format == VK_FORMAT_R8G8B8A8_SRGB;
+        const int scale = std::max(1, int(R->swap.height) / 540);
+        const uint32_t gw = uint32_t(PacingGraph::kLogicalW * scale);
+        const uint32_t gh = uint32_t(PacingGraph::kLogicalH * scale);
+        if (!(bgra || rgba))
+            Count("swap: pacing graph skipped, swapchain format is not 8-bit RGBA/BGRA");
+        else if (gw > R->swap.width || gh > R->swap.height)
+            Count("swap: pacing graph skipped, window too small");
+        else
+        {
+            Buffer& stage = R->swap.graphStage[R->swap.graphSlot];
+            R->swap.graphSlot = (R->swap.graphSlot + 1) % (kMaxFramesInFlight + 1);
+            const VkDeviceSize bytes = VkDeviceSize(gw) * gh * 4;
+            if (stage.buffer && stage.size < bytes)
+            {
+                // A bigger window: the slot is a full ring old, so nothing in flight
+                // still reads it.
+                vkDestroyBuffer(R->device, stage.buffer, nullptr);
+                vkFreeMemory(R->device, stage.memory, nullptr);
+                stage = Buffer{};
+            }
+            if (!stage.buffer &&
+                !CreateBuffer(stage, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                              false))
+                Count("swap: pacing graph allocation FAILED");
+            if (stage.mapped)
+            {
+                PacingGraph::Info info;
+                info.refreshHz = Host_DisplayRefreshHz();
+                const int us = Vd_VblankPeriodUs();
+                info.capFps = us > 1000 ? int(std::lround(500000.0 / us)) : 0;
+                PacingGraph::Render(stage.mapped, int(gw), int(gh), scale, bgra, info);
+                VkBufferImageCopy up{};
+                up.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                up.imageOffset = { 8, 8, 0 };
+                up.imageExtent = { gw, gh, 1 };
+                if (gw + 8 <= R->swap.width && gh + 8 <= R->swap.height)
+                {
+                    // The frame blit (and the F4 panel) wrote these pixels already: order
+                    // the two transfer writes, or they race on the overlap.
+                    VkImageMemoryBarrier waw{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+                    waw.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    waw.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                    waw.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    waw.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    waw.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    waw.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                    waw.image = R->swap.images[index];
+                    waw.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+                    vkCmdPipelineBarrier(R->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                                         nullptr, 1, &waw);
+                    vkCmdCopyBufferToImage(R->cmd, stage.buffer, R->swap.images[index],
+                                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &up);
+                    Count("swap: pacing graph drawn");
+                }
+            }
+        }
+    }
+
     // THE XENONLIVE OVERLAY (kernel/xlive_overlay_glue.cpp): friends, invitations and
     // notifications, drawn by Dear ImGui through its Vulkan backend straight onto the
     // swapchain image, with dynamic rendering — no render pass, no pipeline of ours.
@@ -15175,6 +17627,7 @@ void RecordSwapchainBlit(Image& source, uint32_t width, uint32_t height)
 // submit that contains the blit, and it waits on that submit's semaphore rather than on
 // a fence — which is the whole reason this is cheaper than the readback: nothing on the
 // CPU waits for the GPU to finish the frame before the window can show it.
+
 void PresentSwapchain()
 {
     if (R->swap.acquired == UINT32_MAX)
@@ -15185,7 +17638,93 @@ void PresentSwapchain()
     pi.swapchainCount = 1;
     pi.pSwapchains = &R->swap.swapchain;
     pi.pImageIndices = &R->swap.acquired;
+    // The present id (VK_KHR_present_wait), first in the pNext chain.
+    const uint64_t presentId = R->pw.on ? R->pw.nextId++ : 0;
+    VkPresentIdKHR pid{ VK_STRUCTURE_TYPE_PRESENT_ID_KHR };
+    pid.swapchainCount = 1;
+    pid.pPresentIds = &presentId;
+    // The present's timing request (Renderer::Pace): the refresh it is for, if pacing
+    // engaged, and a request for feedback on when it reached the display.
+    const PaceRequest preq = Pace_Target();
+    const uint64_t targetNs = preq.absNs;
+    VkPresentTimeGOOGLE pt{ R->pace.nextId,
+                            targetNs ? PresentPacing::NsToClock(R->pace.clock, targetNs) : 0 };
+    VkPresentTimesInfoGOOGLE pti{ VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE };
+#if defined(VK_EXT_present_timing)
+    VkPresentTimingInfoEXT pte{ VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT };
+    VkPresentTimingsInfoEXT ptis{ VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT };
+#endif
+    if (R->pace.swapchainReady &&
+        R->pace.backend == Renderer::Pace::Backend::DisplayTiming)
+    {
+        ++R->pace.nextId;
+        pti.swapchainCount = 1;
+        pti.pTimes = &pt;
+        pi.pNext = &pti;
+    }
+#if defined(VK_EXT_present_timing)
+    else if (R->pace.swapchainReady &&
+             R->pace.backend == Renderer::Pace::Backend::PresentTiming)
+    {
+        pte.timeDomainId = R->pace.timeDomainId;
+        pte.targetTime = targetNs ? PresentPacing::NsToClock(R->pace.clock, targetNs) : 0;
+        if (preq.relNs)
+        {
+            // A duration after the previous present's targetTimeDomainPresentStage. On
+            // the stage-local domain (clock Unknown) that is nanoseconds.
+            pte.flags = VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT;
+            pte.targetTime = R->pace.clock == PresentPacing::Clock::Unknown
+                                 ? preq.relNs
+                                 : PresentPacing::NsToClock(R->pace.clock, preq.relNs);
+        }
+        pte.targetTimeDomainPresentStage = R->pace.stage;
+        // Feedback for every present while the queue has room (it is drained after
+        // every present, so it never comes close); past that the present goes out with
+        // no request rather than failing with VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT.
+        if (R->pace.outstanding < 24)
+        {
+            pte.presentStageQueries = R->pace.stage;
+            ++R->pace.outstanding;
+        }
+        ptis.swapchainCount = 1;
+        ptis.pTimingInfos = &pte;
+        pi.pNext = &ptis;
+    }
+#endif
+    if (R->pw.on)
+    {
+        pid.pNext = pi.pNext;
+        pi.pNext = &pid;
+    }
+    const uint64_t beforeNs = PresentPacing::ClockNowNs(R->pace.clock);
     const VkResult rc = vkQueuePresentKHR(R->queue, &pi);
+    if (R->pace.trace)
+        R->pace.sent[pt.presentID % 64] = { pt.presentID, presentId, beforeNs,
+                                            PresentPacing::ClockNowNs(R->pace.clock),
+                                            targetNs };
+    if (R->pw.on && (rc == VK_SUCCESS || rc == VK_SUBOPTIMAL_KHR))
+        PresentWait_Post(R->swap.swapchain, presentId);
+    Pace_Collect();
+    // The present-CALL interval, the graph's fallback when there is no present_wait.
+    {
+        static std::chrono::steady_clock::time_point lastCall{};
+        const auto now = std::chrono::steady_clock::now();
+        double cpuMs = -1.0;
+        if (lastCall.time_since_epoch().count())
+        {
+            cpuMs = std::chrono::duration<double, std::milli>(now - lastCall).count();
+            PacingGraph::AddSample(cpuMs, PacingGraph::Source::Cpu);
+        }
+        lastCall = now;
+        // The same cap the graph's title shows (Vd_VblankPeriodUs is half the cap's
+        // period). R->frame and drawsThisFrame still describe the frame just presented:
+        // BeginFrame resets them for the next one.
+        const int capUs = Vd_VblankPeriodUs();
+        PacingGraph::LogPresent(R->frame, presentId, uint32_t(R->drawsThisFrame), cpuMs,
+                                Host_DisplayRefreshHz(),
+                                capUs > 1000 ? 500000.0 / capUs : 0.0,
+                                "?");   // no engine state name in this port; title_bench.py uses draws
+    }
     if (rc == VK_SUCCESS)
         R->swap.presents++;
     else if (rc == VK_SUBOPTIMAL_KHR)
@@ -15844,10 +18383,10 @@ StreamLoc UploadStream(uint8_t* base, uint32_t va, uint64_t bytes, uint32_t endi
                 // Until part 23 it was, and that was correct: the submit was synchronous,
                 // so every draw pointing at this slot came from a frame whose fence had
                 // been waited on. With frames in flight it is a wrong mesh, silently. So
-                // the write goes to the entry's twin and the two alternate — see
-                // `PersistEntry::alt` for why two is exactly enough.
+                // the write goes to the entry's oldest spare slot and they rotate; see
+                // `PersistEntry::alt` for how many slots that takes.
                 //
-                // When no twin can be had (the store is full) the entry is DROPPED rather
+                // When no spare can be had (the store is full) the entry is DROPPED rather
                 // than overwritten. That costs this stream a per-frame copy and puts it
                 // back on the pre-store path, which is the same trade the `overflow`
                 // counter below already makes; the alternative is trading correctness for
@@ -15878,14 +18417,21 @@ StreamLoc UploadStream(uint8_t* base, uint32_t va, uint64_t bytes, uint32_t endi
                 bool safe = true;
                 if (R->framesInFlight > 1)
                 {
-                    if (e.alt == VkDeviceSize(-1))
+                    const uint32_t last = R->framesInFlight - 2;
+                    VkDeviceSize next = e.alt[last];
+                    if (next == VkDeviceSize(-1))
                     {
-                        const VkDeviceSize a = PersistAlloc(bytes);
-                        if (a != VkDeviceSize(-1))
-                            e.alt = a;
+                        next = PersistAlloc(bytes);
+                        if (last > 0 && next != VkDeviceSize(-1))
+                            Count("stream store: spare slot allocated, three-frame rotation");
                     }
-                    if (e.alt != VkDeviceSize(-1))
-                        std::swap(e.at, e.alt);
+                    if (next != VkDeviceSize(-1))
+                    {
+                        for (uint32_t i = last; i > 0; --i)
+                            e.alt[i] = e.alt[i - 1];
+                        e.alt[0] = e.at;
+                        e.at = next;
+                    }
                     else
                         safe = false;
                 }
@@ -21566,8 +24112,28 @@ void DoDraw(uint8_t* base, const Pm4Draw& draw, const uint32_t* regs,
 
     // PARALLEL RECORD's capture (part 89, design (b)) — declared here because the
     // vertex and index sections below fill it too; see the block in recordState.
-    DrawCapture cap;
+    //
+    // Filled IN PLACE in `capBuf` instead of built in a local and copied in at the end.
+    // The local was ~456 bytes and `push_back(cap)` copied all of it on every draw (the
+    // plan's "DrawCapture vector push (1.5%, a copy per draw)"); emplace_back reserves
+    // the slot now and the guard pops it on the early returns below, so the draw path
+    // writes the capture once. `capStorage` is used only in the non-capturing path,
+    // where nothing ever reads it.
     const bool capturing = R->capActive;
+    DrawCapture capStorage;
+    if (capturing)
+        R->capBuf.emplace_back();
+    struct CaptureSlotGuard
+    {
+        std::vector<DrawCapture>* buf = nullptr;
+        bool committed = false;
+        ~CaptureSlotGuard()
+        {
+            if (buf && !committed)
+                buf->pop_back();
+        }
+    } capGuard{ capturing ? &R->capBuf : nullptr, false };
+    DrawCapture& cap = capturing ? R->capBuf.back() : capStorage;
 
     ProfScope _pRecord(&g_prof.record);
     {
@@ -22760,7 +25326,7 @@ void DoDraw(uint8_t* base, const Pm4Draw& draw, const uint32_t* regs,
             cap.gateCount = draw.indexCount;
             cap.gateIndxOffset = indxOffset;
         }
-        R->capBuf.push_back(cap);
+        capGuard.committed = true;
         ++g_prCaptured;
         if (R->capBuf.size() >= R->parRecChunk)
             ParRec_Handoff();
@@ -24373,8 +26939,21 @@ bool InitCommon()
     // wins: one frame of overlap already covers a GPU shorter than the CPU, so 3 should
     // read as noise, and if it does not then the model of where the time goes is wrong
     // and that is worth knowing. Both are one binary, which is what makes the A/B legal.
+    //
+    // EXCEPT ON macOS, WHERE THREE IS THE DEFAULT (Case Zero 5f1de57). main.cpp lets
+    // MoltenVK encode submits on its own queue, so a frame is in flight for its encode AND
+    // its GPU time. In Case Zero, at 8,000 draws or more on an M4 Pro, that was longer than
+    // cz-draw's own frame, and with two slots it waited about 2.1 ms a frame on the fence;
+    // with three, 0 to 0.25 ms. Those are not Case West numbers (docs/imported-fixes.md
+    // section 21). The price is one more frame of latency. CW_VK_FRAMES_IN_FLIGHT=2 is the
+    // control; other platforms keep two, because their encode is not deferred.
+#if defined(__APPLE__)
+    constexpr uint32_t kDefaultFramesInFlight = 3;
+#else
+    constexpr uint32_t kDefaultFramesInFlight = 2;
+#endif
     static const char* fifEnv = Env("CW_VK_FRAMES_IN_FLIGHT");
-    R->framesInFlight = fifEnv ? uint32_t(strtoul(fifEnv, nullptr, 10)) : 2;
+    R->framesInFlight = fifEnv ? uint32_t(strtoul(fifEnv, nullptr, 10)) : kDefaultFramesInFlight;
     if (R->framesInFlight < 1)
         R->framesInFlight = 1;
     if (R->framesInFlight > kMaxFramesInFlight)
@@ -24461,7 +27040,7 @@ bool InitCommon()
                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                      false) ||
+                      false, nullptr, /*concurrentWithCopy=*/true) ||
         !CreateBuffer(R->readback,
                       // Big enough for the presented frame AND for the largest snapshot
                       // CW_VK_SNAP_DUMP might read back — this title's shadow cascade
@@ -24488,7 +27067,7 @@ bool InitCommon()
     {
         VkCommandBufferAllocateInfo tcbi{
             VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
-        tcbi.commandPool = R->cmdPool;
+        tcbi.commandPool = R->copyQueueOn ? R->texCopyPool : R->cmdPool;
         tcbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         tcbi.commandBufferCount = 1;
         VkFenceCreateInfo tfi{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
@@ -25597,7 +28176,8 @@ void DoSwapImpl(uint8_t* base, uint32_t frontBuffer, uint32_t width, uint32_t he
                                    "texPhUs readbackUs recStateUs recVertUs recIdxUs "
                                    "drawOtherUs oKeyUs oPipeUs oFetchUs oShaderUs "
                                    "oBeginUs oTailUs cVsUs cPsUs cShrUs cVsCpUs "
-                                   "cVsPaUs\n");
+                                   "cVsPaUs nowNs mainCpuUs guestDrawCpuUs fileReads "
+                                   "fileKB fileUs\n");
                     // THE PHASE COLUMNS ARE ONLY MEANINGFUL WITH CW_VK_PROFILE SET —
                     // ProfScope records nothing without it and they will all read 0.
                     // Normally that would disqualify them (a probe costing the same order
@@ -25674,7 +28254,7 @@ void DoSwapImpl(uint8_t* base, uint32_t frontBuffer, uint32_t width, uint32_t he
                     // arithmetic be checkable.
                     fprintf(trace,
                             " %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu "
-                            "%llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+                            "%llu %llu %llu %llu %llu %llu %llu %llu %llu",
                             d(g_prof.record, prevPhase.record),
                             d(g_prof.streams, prevPhase.streams),
                             d(g_prof.streamGuard, prevPhase.streamGuard),
@@ -25696,6 +28276,30 @@ void DoSwapImpl(uint8_t* base, uint32_t frontBuffer, uint32_t width, uint32_t he
                             d(g_prof.constShared, prevPhase.constShared),
                             d(g_prof.constVsCopy, prevPhase.constVsCopy),
                             d(g_prof.constVsPatch, prevPhase.constVsPatch));
+                    // THE GUEST'S SIDE of a long frame: `residualUs` says only that the title
+                    // had not submitted. Busy (its thread's CPU), reading the disc, or neither
+                    // (waiting). nowNs is the clock CW_VK_PACE_TRACE uses, to join the two.
+                    static double prevMain = 0, prevDraw = 0;
+                    static uint64_t prevReads = 0, prevBytes = 0, prevReadNs = 0;
+                    auto cpu = [](const char* name, double& prev) {
+                        const double v = GuestThread::CpuSecondsOf(name);
+                        const double us = v >= prev ? (v - prev) * 1e6 : 0;
+                        prev = v;
+                        return us;
+                    };
+                    const uint64_t reads = g_fileReads.load(std::memory_order_relaxed);
+                    const uint64_t bytes = g_fileReadBytes.load(std::memory_order_relaxed);
+                    const uint64_t readNs = g_fileReadNs.load(std::memory_order_relaxed);
+                    const double mainUs = cpu("Main Thread", prevMain);
+                    const double drawUs = cpu("Draw Thread", prevDraw);
+                    fprintf(trace, " %llu %.0f %.0f %llu %llu %llu\n",
+                            (unsigned long long)nowNs, mainUs, drawUs,
+                            (unsigned long long)(reads - prevReads),
+                            (unsigned long long)((bytes - prevBytes) / 1024),
+                            (unsigned long long)((readNs - prevReadNs) / 1000));
+                    prevReads = reads;
+                    prevBytes = bytes;
+                    prevReadNs = readNs;
                 }
                 prevTexForTrace = g_texRealUploads;
                 prevTexBytesForTrace = g_texUploadBytes;
@@ -25921,7 +28525,7 @@ void DoSwapImpl(uint8_t* base, uint32_t frontBuffer, uint32_t width, uint32_t he
                             "[split] per frame: ops %.0f draws %.0f stores %.0f irq %.1f "
                             "logdw %.0f (%.0f runs + %.0f merged) | wspace %llu dempty %llu irqwait %.2f ms/frame "
                             "(%.0f us each) | didle %.2f ms/frame | waits unmet %.1f/frame "
-                            "of which on OUR store %.1f, run-ahead %.1f\n",
+                            "of which on OUR store %.1f, run-ahead %.1f | tail pub %.0f/frame\n",
                             double(st.ops - last.ops) / double(frames),
                             double(st.draws - last.draws) / double(frames),
                             double(st.stores - last.stores) / double(frames),
@@ -25939,7 +28543,8 @@ void DoSwapImpl(uint8_t* base, uint32_t frontBuffer, uint32_t width, uint32_t he
                             double(st.dIdleNs - last.dIdleNs) * 1e-6 / double(frames),
                             double(st.waitsUnmet - last.waitsUnmet) / double(frames),
                             double(st.waitsOnOurStore - last.waitsOnOurStore) / double(frames),
-                            double(st.waitsByPending - last.waitsByPending) / double(frames));
+                            double(st.waitsByPending - last.waitsByPending) / double(frames),
+                            double(st.tailPublishes - last.tailPublishes) / double(frames));
                     fprintf(stderr,
                             "[split]   D idle after: draw %.2f store %.2f irq %.2f swap %.2f "
                             "other %.2f ms/frame | unmet by word: %08X %.1f  %08X %.1f  "
@@ -28771,6 +31376,13 @@ void VkRenderer_RequestInternalRes(uint32_t w, uint32_t h)
         g_resWHPending.store((uint64_t(w) << 32) | h, std::memory_order_release);
 }
 
+void VkRenderer_RunningInternalRes(uint32_t* w, uint32_t* h)
+{
+    const uint64_t next = g_resWHPending.load(std::memory_order_acquire);
+    *w = next ? uint32_t(next >> 32) : g_internalW.load(std::memory_order_relaxed);
+    *h = next ? uint32_t(next) : g_internalH.load(std::memory_order_relaxed);
+}
+
 namespace
 {
 
@@ -29013,6 +31625,11 @@ void VkRenderer_RequestSwapchainRebuild()
 int VkRenderer_MsaaSamples()
 {
     return R ? int(R->msaaSamples) : 0;
+}
+
+uint64_t VkRenderer_PresentRefreshNs()
+{
+    return g_presentRefreshNs.load(std::memory_order_relaxed);
 }
 
 float VkRenderer_WideFovFactor()
@@ -29529,10 +32146,10 @@ void VkRenderer_DumpStats()
             // Resolve the pointer back to the shader's HASH, which is the only identity
             // this renderer keeps and the one the .spv/.meta.json files are named by.
             uint64_t hash = 0;
-            for (size_t k = 0; k < R->shaders.vals.size(); k++)
-                if (&R->shaders.vals[k] == v[i].second)
+            for (const auto& s : R->shaders.slots)
+                if (&s.val == v[i].second)
                 {
-                    hash = R->shaders.keys[k];
+                    hash = s.key;
                     break;
                 }
             fprintf(stderr, "[vk]     %016llx  %10llu draws\n",

@@ -241,6 +241,10 @@ BudgetState& State()
     return s;
 }
 
+// Guards the grants. The audio, XMA and draw threads all register while the game boots, and
+// a push_back can move the list under another thread's scan.
+std::mutex g_grantsMutex;
+
 }   // namespace
 
 unsigned ThreadBudget_PhysicalCores() { return State().physical; }
@@ -249,6 +253,7 @@ unsigned ThreadBudget_Total() { return State().total; }
 
 unsigned ThreadBudget_Take(const char* pool, unsigned desired, const char* overrideEnv)
 {
+    std::lock_guard<std::mutex> lock(g_grantsMutex);
     BudgetState& s = State();
     const char* name = pool ? pool : "?";
     for (const Grant& g : s.grants)
@@ -280,6 +285,7 @@ unsigned ThreadBudget_Take(const char* pool, unsigned desired, const char* overr
 
 void ThreadBudget_Note(const char* pool, unsigned threads, const char* how)
 {
+    std::lock_guard<std::mutex> lock(g_grantsMutex);
     BudgetState& s = State();
     const char* name = pool ? pool : "?";
     for (Grant& g : s.grants)
@@ -328,6 +334,7 @@ bool ThreadBudget_SetLowPriority(bool low)
 
 void ThreadBudget_Report()
 {
+    std::lock_guard<std::mutex> lock(g_grantsMutex);
     BudgetState& s = State();
     if (!s.dirty)
         return;

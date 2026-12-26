@@ -33,6 +33,8 @@
 #include <string>
 #include <vector>
 
+#include "settings_menu.h"
+
 // Bring up the window, the renderer and the game-controller subsystem.
 //
 // Returns false when the runtime is deliberately headless (CW_NO_WINDOW=1) or when
@@ -69,7 +71,9 @@ void Host_ProgressEnd();
 // double-click gets it while every dev recipe stays exactly as it was. Headless,
 // CW_NO_WINDOW or a failed SDL init return true immediately: the launcher must
 // never be able to take a gate run hostage.
-bool Host_RunLauncher();
+// `xexPath` is what PLAY would boot: PLAY only starts the game when that file is there, or
+// when it is the default location and a package is waiting to be unpacked into it.
+bool Host_RunLauncher(const std::string& xexPath);
 
 // True once Host_WindowInit has succeeded. The input path asks this rather than
 // assuming, because "no window" and "window with nothing pressed" are different
@@ -121,6 +125,21 @@ void Host_RequestQuit(const char* why);
 // Inline and header-only on purpose: it is called once per presented frame from
 // two modules and pure arithmetic, and 64-bit intermediates keep 5120x2880-scale
 // products out of overflow.
+// Where the overlays' logical canvas lands in a window: as large as fits, and centred both
+// ways. The renderer blits with it and the mouse is mapped back through it, so a click lands
+// on what is drawn. Fitting by height alone made the 16:9 canvas wider than a 16:10
+// screen, and the settings panel sat right of centre there.
+struct HostOverlayMap
+{
+    double scale, offX, offY;
+};
+inline HostOverlayMap Host_OverlayMap(double winW, double winH, double baseW, double baseH)
+{
+    const double byW = winW / baseW, byH = winH / baseH;
+    const double scale = byW < byH ? byW : byH;
+    return { scale, (winW - baseW * scale) / 2.0, (winH - baseH * scale) / 2.0 };
+}
+
 inline void Host_AspectFitRect(uint32_t srcW, uint32_t srcH, uint32_t dstW,
                                uint32_t dstH, int32_t& x, int32_t& y, uint32_t& w,
                                uint32_t& h)
@@ -164,6 +183,11 @@ struct HostPadState
 // The pad state the guest should see. Pad 0 is the physical SDL controller; pad 1 is
 // the keyboard. False when there is no window or the index is not one of those two.
 bool Host_PadState(uint32_t userIndex, HostPadState& out);
+
+// Whose button names the prompts should carry: the CONTROLLER LAYOUT setting, or for AUTO
+// the pad that is plugged in. Never Auto. Callable from any thread.
+enum class CzPadLayout : int;
+CzPadLayout Host_PadLayout();
 
 // One-shot F2 edge used by the title's explicit DebugJump bridge. Consuming the
 // edge keeps the frontend request independent of the guest's controller polling
@@ -294,11 +318,9 @@ void Host_ShowRendererFailure(const char* why);
 // every consumer treats that as "no clamp" rather than refusing.
 bool Host_DisplaySize(uint32_t* w, uint32_t* h);
 
-// The display's usable MODE LIST: distinct WxH pairs the display reports AND the
-// renderer can produce (Settings_ValidInternalRes), ascending, written as w,h pairs
-// into `wh` (2*maxPairs u32 capacity). Returns the pair count; 0 when headless or
-// not yet published — the caller falls back to a synthesized list.
-int Host_DisplayModeList(uint32_t* wh, int maxPairs);
+// What the in-game settings panel needs to know about the screen and this run
+// (host/settings_menu.h). Callable from any thread.
+SettingsMenu::Machine Host_PanelMachine();
 
 // The debug overlay, rasterised into an RGBA8 buffer for a caller that has no
 // SDL_Renderer — i.e. the Vulkan swapchain present path, which is the default since part
@@ -323,6 +345,14 @@ int Host_DisplayModeList(uint32_t* wh, int maxPairs);
 // the menu actually occupies, and needs no blending to be correct.
 bool Host_DebugOverlayRender(std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height,
                              uint32_t& x, uint32_t& y, uint32_t& baseW, uint32_t& baseH);
+
+// The refresh rate of the display the window is on, in whole Hz (0 = not known yet).
+// Re-read once a second by the window thread; safe to call from any thread.
+int Host_DisplayRefreshHz();
+// The EXACT refresh period of that display in ns (0 = not known yet), from the best
+// source available: the presentation engine (VkRenderer_PresentRefreshNs), else the OS
+// (host/display_refresh.h), else SDL's whole Hz. The refresh-aware frame caps divide it.
+uint64_t Host_DisplayRefreshNs();
 
 // Host-rendered replacement for the retail build's missing blue debug-menu layer.
 // The labels still come from the genuine guest cDebugMenu nodes.

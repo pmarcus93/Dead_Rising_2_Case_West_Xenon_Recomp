@@ -532,6 +532,34 @@ int main(int argc, char** argv)
         }
     }
 
+#if defined(__APPLE__)
+    // MOLTENVK ENCODES ON ITS OWN QUEUE (Case Zero a35f13f). By default MoltenVK turns the
+    // frame's Vulkan commands into Metal INSIDE vkQueueSubmit, on the calling thread, which
+    // is cw-draw. MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=0 moves that work to a GCD queue.
+    // Case Zero measured it on an M4 Pro, on frames of 8,000 draws or more: cz-draw CPU
+    // about 10.8 -> 6.6 ms a frame, GPU time unchanged. Those are not Case West numbers
+    // (docs/imported-fixes.md section 21 has ours).
+    //
+    // The hazard: the encode now reads command state AFTER submit returns, so a descriptor
+    // rewritten while its frame is pending would show as an occasional wrong texture. For
+    // any such report try CW_MVK_SYNC_SUBMIT=1 first: it leaves MoltenVK's own default.
+    // Set before anything can load MoltenVK, which reads its configuration once. An
+    // explicit MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS in the environment always wins.
+    // The explicit variable is tested first, so the log names the side that is really in use.
+    if (const char* mvk = getenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS"))
+        fprintf(stderr, "[host] MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS=%s from the environment%s\n",
+                mvk, getenv("CW_MVK_SYNC_SUBMIT") ? " (CW_MVK_SYNC_SUBMIT ignored)" : "");
+    else if (getenv("CW_MVK_SYNC_SUBMIT"))
+        fprintf(stderr, "[host] MoltenVK submits synchronous, on the submitting thread "
+                        "(CW_MVK_SYNC_SUBMIT)\n");
+    else
+    {
+        setenv("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0", /*overwrite=*/0);
+        fprintf(stderr, "[host] MoltenVK encodes submits on its own queue "
+                        "(CW_MVK_SYNC_SUBMIT=1 is the control)\n");
+    }
+#endif
+
     const std::string xexDefault = HostPaths::GameXex().string();
     const char* xexPath = argc > 1           ? argv[1]
                           : getenv("CW_XEX") ? getenv("CW_XEX")
@@ -548,7 +576,7 @@ int main(int argc, char** argv)
         {
             ContentSetRootFromGameDir(HostPaths::Game().string());
             Settings_Load((ContentSettingsDir() / "cw_settings.txt").string());
-            if (!Host_RunLauncher())
+            if (!Host_RunLauncher(xexPath))
                 return 0; // the player closed the launcher: a quit, not an error
         }
     }

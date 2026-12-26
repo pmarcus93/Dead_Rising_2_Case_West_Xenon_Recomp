@@ -250,7 +250,184 @@ def canonical_codes(lengths):
     return codes
 
 
-def lzx_encode_stream(data):
+def resolve(ops):
+    R = [1, 1, 1]
+    resolved = []
+    for op in ops:
+        if op[0] == 'lit':
+            resolved.append(op)
+            continue
+        _, off, length = op
+        if off == R[0]:
+            fmt = 0
+        elif off == R[1]:
+            fmt = 1
+            R[1] = R[0]; R[0] = off
+        elif off == R[2]:
+            fmt = 2
+            R[2] = R[0]; R[0] = off
+        else:
+            fmt = off + 2
+            R[2] = R[1]; R[1] = R[0]; R[0] = off
+        resolved.append(('m', fmt, length))
+    return resolved
+
+
+def symbol_freqs(rops):
+    main_freq = [0] * 496         # 256 literals + 30 slots * 8
+    len_freq = [0] * 249
+    for op in rops:
+        if op[0] == 'lit':
+            main_freq[op[1]] += 1
+        else:
+            _, fmt, length = op
+            slot = max(s for s in range(30) if LZX_BASE[s] <= fmt)
+            header = min(length - 2, 7)
+            main_freq[256 + slot * 8 + header] += 1
+            if header == 7:
+                len_freq[length - 2 - 7] += 1
+    return main_freq, len_freq
+
+
+TIGHT_PASSES = 4
+
+
+def tight_parse(chunk):
+    """The matches for one chunk, chosen by price instead of greedily: a shortest path over the
+    chunk, where a literal or a match costs the bits it would really take. The first pass guesses
+    8 bits per symbol; each later one uses the Huffman lengths of the pass before it.
+
+    WHY: layout.bin pins an archive's size, and on a big layout text the greedy parse is about 9%
+    larger than the shipped stream (igpause_master.txt: 13,506 bytes against 12,358). This one is
+    smaller than the shipped stream. The stream format is the same; only the choice of matches
+    changes. It is opt-in, so files made with the greedy parse keep their bytes."""
+    n = len(chunk)
+    slot_of = [max(s for s in range(30) if LZX_BASE[s] <= f) for f in range(0x8002)]
+
+    # Per position: matches of growing length, each at the nearest distance that has it.
+    last = {}
+    cands = []
+    for i in range(n):
+        found = []
+        if i + 3 <= n:
+            seen = last.setdefault(chunk[i:i + 3], [])
+            limit = min(257, n - i)
+            best = 2
+            for j in reversed(seen[-256:]):
+                if i - j > 0x8000 - 2:
+                    break
+                if chunk[j + best] != chunk[i + best]:
+                    continue
+                length = 3
+                while length < limit and chunk[j + length] == chunk[i + length]:
+                    length += 1
+                if length > best:
+                    best = length
+                    found.append((length, i - j))
+                    if length == limit:
+                        break
+            seen.append(i)
+        cands.append(found)
+
+    main_price = [8] * 496
+    len_price = [8] * 249
+    for _ in range(TIGHT_PASSES):
+        cost = [1 << 60] * (n + 1)
+        cost[0] = 0
+        came = [None] * (n + 1)       # (previous position, offset; 0 = literal)
+        hist = [None] * (n + 1)       # R0-R2 on the cheapest way here
+        hist[0] = (1, 1, 1)
+        for i in range(n):
+            here = cost[i]
+            r = hist[i]
+            c = here + main_price[chunk[i]]
+            if c < cost[i + 1]:
+                cost[i + 1] = c
+                came[i + 1] = (i, 0)
+                hist[i + 1] = r
+            # (formatted offset, offset, longest, shortest worth trying, history after)
+            opts = []
+            limit = min(257, n - i)
+            after = (r, (r[1], r[0], r[2]), (r[2], r[1], r[0]))
+            for fmt in range(3):
+                off = r[fmt]
+                if off > i or (fmt and off == r[0]):
+                    continue
+                length = 0
+                while length < limit and chunk[i - off + length] == chunk[i + length]:
+                    length += 1
+                if length >= 3:
+                    opts.append((fmt, off, length, 3, after[fmt]))
+            shorter = 2
+            for length, off in cands[i]:
+                if off not in r:
+                    opts.append((off + 2, off, length, shorter + 1, (off, r[0], r[1])))
+                shorter = length
+            for fmt, off, longest, shortest, nr in opts:
+                slot = slot_of[fmt]
+                base = here + LZX_EXTRA[slot]
+                sym = 256 + slot * 8
+                # Every length up to 9, then only the three longest: the ones between gain
+                # almost nothing and would make this quadratic.
+                for length in range(shortest, longest + 1):
+                    if 9 < length < longest - 2:
+                        continue
+                    c = base + main_price[sym + min(length - 2, 7)]
+                    if length >= 9:
+                        c += len_price[length - 9]
+                    if c < cost[i + length]:
+                        cost[i + length] = c
+                        came[i + length] = (i, off)
+                        hist[i + length] = nr
+        ops = []
+        i = n
+        while i:
+            j, off = came[i]
+            ops.append(('m', off, i - j) if off else ('lit', chunk[j]))
+            i = j
+        ops.reverse()
+        main_freq, len_freq = symbol_freqs(resolve(ops))
+        main_price = [b or 13 for b in huffman_lengths(main_freq, 16)]
+        len_price = [b or 11 for b in huffman_lengths(len_freq, 16)]
+    return ops
+
+
+def greedy_parse(chunk):
+    n = len(chunk)
+    ops = []                      # ('lit', byte) or ('m', offset, length)
+    last = {}                     # 3-gram -> list of positions (most recent last)
+    i = 0
+    while i < n:
+        best = None               # (length, offset)
+        if i + 3 <= n:
+            key = chunk[i:i + 3]
+            for j in reversed(last.get(key, [])[-64:]):   # bounded chain
+                off = i - j
+                if off > 0x8000 - 2:
+                    break
+                length = 3
+                limit = min(257, n - i)
+                while length < limit and chunk[j + length] == chunk[i + length]:
+                    length += 1
+                if not best or length > best[0]:
+                    best = (length, off)
+                    if length >= 128:
+                        break
+        if best and best[0] >= 3:
+            length, off = best
+            ops.append(('m', off, length))
+            for p in range(i, min(i + length, n - 2)):
+                last.setdefault(chunk[p:p + 3], []).append(p)
+            i += length
+        else:
+            ops.append(('lit', chunk[i]))
+            if i + 3 <= n:
+                last.setdefault(chunk[i:i + 3], []).append(i)
+            i += 1
+    return ops
+
+
+def lzx_encode_stream(data, multi_chunk=False, tight=False):
     """A real, small LZX compressor: greedy LZ77 over the full 32 KB window with
     per-chunk canonical Huffman trees, emitting VERBATIM blocks — the same shape
     the shipped encoder uses for the frontend text entries.
@@ -269,7 +446,10 @@ def lzx_encode_stream(data):
     tools/big_decompress (libmspack — the decoder lineage the recompiler links),
     and the structural conventions (canonical code assignment, delta/run tree
     encoding, R0-R2 offset history) are transcribed from lzxd.c, not guessed."""
-    assert len(data) <= 0x8000, \
+    # multi_chunk: the refusal below was measured in Case Zero on preload4.big's boot
+    # preload, which rejects every re-encode. An archive the game reads LOOSE is
+    # different: there Case Zero's game decoded a 7-chunk stream from this encoder.
+    assert multi_chunk or len(data) <= 0x8000, \
         f'lzx_encode_stream: {len(data)} bytes needs multiple chunks, and multi-' \
         'chunk streams from this encoder are REFUSED by the guest decoder'
     out = bytearray()
@@ -278,76 +458,16 @@ def lzx_encode_stream(data):
         chunk = data[start:start + 0x8000]
         n = len(chunk)
 
-        # ---- pass 1: greedy LZ77 with an R0/R1/R2-aware cost preference
-        ops = []                      # ('lit', byte) or ('m', offset, length)
-        last = {}                     # 3-gram -> list of positions (most recent last)
-        i = 0
-        while i < n:
-            best = None               # (length, offset)
-            if i + 3 <= n:
-                key = chunk[i:i + 3]
-                for j in reversed(last.get(key, [])[-64:]):   # bounded chain
-                    off = i - j
-                    if off > 0x8000 - 2:
-                        break
-                    length = 3
-                    limit = min(257, n - i)
-                    while length < limit and chunk[j + length] == chunk[i + length]:
-                        length += 1
-                    if not best or length > best[0]:
-                        best = (length, off)
-                        if length >= 128:
-                            break
-            if best and best[0] >= 3:
-                length, off = best
-                ops.append(('m', off, length))
-                for p in range(i, min(i + length, n - 2)):
-                    last.setdefault(chunk[p:p + 3], []).append(p)
-                i += length
-            else:
-                ops.append(('lit', chunk[i]))
-                if i + 3 <= n:
-                    last.setdefault(chunk[i:i + 3], []).append(i)
-                i += 1
+        # ---- pass 1: choose the matches
+        if tight:
+            ops = tight_parse(chunk)
+        else:
+            ops = greedy_parse(chunk)
 
         # ---- pass 2: symbol frequencies (with the R-history resolved now, so
         # the emitted symbols are exactly the counted ones)
-        def resolve(ops):
-            R = [1, 1, 1]
-            resolved = []
-            for op in ops:
-                if op[0] == 'lit':
-                    resolved.append(op)
-                    continue
-                _, off, length = op
-                if off == R[0]:
-                    fmt = 0
-                elif off == R[1]:
-                    fmt = 1
-                    R[1] = R[0]; R[0] = off
-                elif off == R[2]:
-                    fmt = 2
-                    R[2] = R[0]; R[0] = off
-                else:
-                    fmt = off + 2
-                    R[2] = R[1]; R[1] = R[0]; R[0] = off
-                resolved.append(('m', fmt, length))
-            return resolved
-
         rops = resolve(ops)
-        main_freq = [0] * 496         # 256 literals + 30 slots * 8
-        len_freq = [0] * 249
-        for op in rops:
-            if op[0] == 'lit':
-                main_freq[op[1]] += 1
-            else:
-                _, fmt, length = op
-                slot = max(s for s in range(30) if LZX_BASE[s] <= fmt)
-                header = min(length - 2, 7)
-                main_freq[256 + slot * 8 + header] += 1
-                if header == 7:
-                    len_freq[length - 2 - 7] += 1
-
+        main_freq, len_freq = symbol_freqs(rops)
         main_len = huffman_lengths(main_freq, 16)
         length_len = huffman_lengths(len_freq, 16)
         if not any(length_len):

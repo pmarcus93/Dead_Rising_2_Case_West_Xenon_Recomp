@@ -49,7 +49,7 @@ to EXACTLY it — one layout record then serves both overlay states. (An earlier
 version of this paragraph said the game only reaches the loose file because
 gen_pc_options.py evicts a nested preload4.big copy — that is a CASE ZERO fact
 that does not transfer: this title reads the frontend banks LOOSE, no
-game_patched layer exists in this tree, and the icons demonstrably render
+game_patched copy of them exists in this tree, and the icons demonstrably render
 without any eviction. Retracted in place, gotcha 13.)
 
 GATES (all run every time, all fatal):
@@ -463,15 +463,23 @@ def patch_camera_layout():
     cam["stored"] = pay
     cam["size2"] = len(dec)
 
+    # This file is served instead of game_patched's, so the pause menu loses its online rows
+    # here too. The archive is padded to the size layout.bin pins; before the rows went it was
+    # 268 bytes over.
+    import patch_pause_menu as _p
+    _p.patch_entry(entries)
+
     out = REPO / "assets/game_kbm/data/frontend/ingame.big"
     out.parent.mkdir(parents=True, exist_ok=True)
-    _g.write_big(str(out), raw, data_start, names_off, entries)
-    # verify nothing else moved and the tokens landed
+    _p.write_pinned(str(out), raw, data_start, names_off, entries)
+    # verify nothing else moved
     _, _, _, ent2 = _g.read_big(str(out))
-    changed = sum(1 for a, b in zip(entries, ent2)
-                  if a["name"] != "cameraview.txt" and a["stored"] != b["stored"])
+    _, _, _, shipped = _g.read_big(str(src))
+    changed = sum(1 for a, b in zip(shipped, ent2)
+                  if a["name"] not in ("cameraview.txt", _p.ENTRY)
+                  and a["stored"] != b["stored"])
     if changed:
-        print(f"GATE FAILED: {changed} non-camera entries changed", file=sys.stderr)
+        print(f"GATE FAILED: {changed} other entries changed", file=sys.stderr)
         sys.exit(1)
     print(f"wrote {out} ({out.stat().st_size} bytes; camera bar glyphs "
           f"-> x_button_ig/LBbutton_ig/RBbutton_ig, both Chuck+Frank bars)")
