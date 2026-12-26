@@ -2229,3 +2229,25 @@ later menu, and `settings_menu_test.cpp` checks the caps on 120 Hz.
 * Crowd level, 114 s at 30 fps (peak 4,246 draws): 0 guest faults, 0 missing shaders, `truncated=0`.
 
 **Owed:** a real screen at another refresh rate, moving the window between screens, Windows, Linux.
+
+## §36: The Mac window uses the screen's real pixels (Case Zero #2), 2026-12-26
+
+| | |
+|---|---|
+| **From** | `becaab2` (the window), `ac6c8d4` (sizes compared in pixels), `1ee9c29` (the size at launch); the size lists as they are on its master (`f695a7e`, `ced4abe`) |
+| **Change** | The game window is created with `SDL_WINDOW_ALLOW_HIGHDPI` on macOS, and window sizes in points are converted to pixels wherever they meet a resolution |
+| **Why** | The drawable was the window's size in points. On a 2x screen the picture was shown at half the screen's pixels and stretched |
+| **Files** | `runtime/host/window.cpp` |
+| **Control** | `CW_NO_HIGHDPI=1` |
+
+One change, because the window alone would open a saved 1280x720 at 2560x1440 pixels. It also ends a wrong
+limit: the screen was read as 1147x745 (points) where it has 2294x1490 pixels, so every saved size above
+1280x720 ran at 1280x720 and the RESOLUTION row had no sizes to offer.
+
+**What differs from Case Zero:** a saved size larger than the screen still runs at 1280x720. Its fit to the
+screen (`39dfd09`, `b147f6e`) is not taken here.
+
+**Checked:** build, `--smoke`, `settings_menu_test`, `refresh_caps_test`, `present_pacing_test`.
+
+**Owed:** every check in the game: sharpness, the size of the window at launch, the RESOLUTION list, the mouse
+in the settings panel, frame times with the larger drawable, a 1x screen, moving between screens.

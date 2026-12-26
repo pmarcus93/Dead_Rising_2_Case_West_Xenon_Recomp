@@ -336,9 +336,9 @@ std::vector<std::pair<uint32_t, uint32_t>> g_displayModes;
 
 // THE RESOLUTION ROW'S LIST, for both menus, ascending: every size that fits on this
 // screen and that the renderer can produce (Settings_ValidInternalRes: no odd widths,
-// nothing under 720 lines or narrower than 16:10). In the desktop's own units, which on
-// macOS are points: the renderer compares a saved size with the same number at boot, and
-// runs a larger one at 1280x720.
+// nothing under 720 lines or narrower than 16:10). `screenW`/`screenH` and the result are
+// pixels: the renderer compares a saved size with the same number at boot, and runs a
+// larger one at 1280x720.
 //
 // The familiar sizes (kStandardRes) are always in it, because the internal resolution is
 // only what the game renders at: no display mode is ever switched to it. The launcher used
@@ -346,7 +346,7 @@ std::vector<std::pair<uint32_t, uint32_t>> g_displayModes;
 // and the panel the display's modes alone, so a size picked in one could be missing from
 // the other.
 std::vector<std::pair<uint32_t, uint32_t>> UsableSizes(int index, uint32_t screenW,
-                                                       uint32_t screenH)
+                                                       uint32_t screenH, int pixScale)
 {
     std::vector<std::pair<uint32_t, uint32_t>> sizes;
     auto add = [&](uint32_t w, uint32_t h) {
@@ -357,12 +357,19 @@ std::vector<std::pair<uint32_t, uint32_t>> UsableSizes(int index, uint32_t scree
     for (int i = 0; i < kStandardResCount; ++i)
         add(kStandardRes[i][0], kStandardRes[i][1]);
     add(screenW, screenH);
+#if !defined(__APPLE__)
+    // NOT ON macOS: its modes are the "looks like" scaled sizes in points, which hold odd
+    // entries like 2294x1432 or 2688x1512.
     for (int i = 0, n = index < 0 ? 0 : SDL_GetNumDisplayModes(index); i < n; ++i)
     {
         SDL_DisplayMode m{};
         if (SDL_GetDisplayMode(index, i, &m) == 0 && m.w > 0 && m.h > 0)
-            add(uint32_t(m.w), uint32_t(m.h));
+            add(uint32_t(m.w * pixScale), uint32_t(m.h * pixScale));
     }
+#else
+    (void)index;
+    (void)pixScale;
+#endif
     std::sort(sizes.begin(), sizes.end(), [](const auto& a, const auto& b) {
         return a.second != b.second ? a.second < b.second : a.first < b.first;
     });
@@ -428,6 +435,25 @@ void PublishDisplayRefresh(int sdlHz)
     Vd_DisplayRefreshChanged(ns);
 }
 
+// Drawable pixels per window point: 2 for a high-DPI window on a Retina display, 1
+// everywhere else (and on every platform but macOS, where the window is never created
+// high-DPI). SDL sizes windows and reports display modes in POINTS there, while the
+// internal resolution is in PIXELS, so every comparison between the two goes through it.
+int WindowPixelScale()
+{
+#if defined(__APPLE__)
+    if (g_window && g_wantVulkanSwapchain)
+    {
+        int ww = 0, wh = 0, dw = 0, dh = 0;
+        SDL_GetWindowSize(g_window, &ww, &wh);
+        SDL_Vulkan_GetDrawableSize(g_window, &dw, &dh);
+        if (ww > 0 && dw >= ww)
+            return (dw + ww / 2) / ww;
+    }
+#endif
+    return 1;
+}
+
 void PublishDisplaySize()
 {
     if (!g_window)
@@ -440,6 +466,15 @@ void PublishDisplaySize()
     g_displayRefreshHz.store(mode.refresh_rate > 0 ? mode.refresh_rate : 0,
                              std::memory_order_relaxed);
     PublishDisplayRefresh(mode.refresh_rate);
+    // macOS REPORTS DISPLAY MODES IN POINTS, and the internal resolution is in PIXELS.
+    // On a Retina laptop the desktop read 1147x745 where the screen is 2294x1490, so a
+    // saved 2048x1152 was "larger than the display" and every launch was clamped to
+    // 1280x720, and the panel's list stopped at the point size. Scale by the window's
+    // own backing ratio (drawable pixels / window points; 1 everywhere but a high-DPI
+    // window). Read off OUR window, so it is the density of the display it sits on.
+    const int pixScale = WindowPixelScale();
+    mode.w *= pixScale;
+    mode.h *= pixScale;
     const uint32_t ow = g_displayW.exchange(uint32_t(mode.w), std::memory_order_acq_rel);
     const uint32_t oh = g_displayH.exchange(uint32_t(mode.h), std::memory_order_acq_rel);
     if (ow != uint32_t(mode.w) || oh != uint32_t(mode.h))
@@ -449,7 +484,7 @@ void PublishDisplaySize()
     // The size list, refreshed whenever the desktop size changed (first publish included).
     if (ow != uint32_t(mode.w) || oh != uint32_t(mode.h))
     {
-        auto modes = UsableSizes(index, uint32_t(mode.w), uint32_t(mode.h));
+        auto modes = UsableSizes(index, uint32_t(mode.w), uint32_t(mode.h), pixScale);
         fprintf(stderr, "[host] display %d offers %zu usable sizes:", index,
                 modes.size());
         for (const auto& [w, h] : modes)
@@ -498,7 +533,9 @@ void ApplyWindowFollowRes(uint32_t w, uint32_t h, const char* why)
                 w, h, why);
         return;
     }
-    int tw = int(w), th = int(h);
+    // In points: a window of w/2 x h/2 points IS w x h pixels on a Retina display.
+    const int pixScale = WindowPixelScale();
+    int tw = int(w) / pixScale, th = int(h) / pixScale;
     const int display = SDL_GetWindowDisplayIndex(g_window);
     SDL_Rect usable{};
     if (SDL_GetDisplayUsableBounds(display < 0 ? 0 : display, &usable) == 0 &&
@@ -1962,7 +1999,7 @@ void PaintLauncher(SDL_Window* win, SDL_Renderer* ren, const SettingsMenu::Pictu
 }
 
 // The launcher's screen: which sizes fit on it.
-SettingsMenu::Machine LauncherMachine(SDL_Window* win, bool pad)
+SettingsMenu::Machine LauncherMachine(SDL_Window* win, SDL_Renderer* ren, bool pad)
 {
     SettingsMenu::Machine m;
     m.padPrompts = pad;
@@ -1970,12 +2007,22 @@ SettingsMenu::Machine LauncherMachine(SDL_Window* win, bool pad)
     m.padDetected = CzPadLayout(g_detectedLayout.load(std::memory_order_relaxed));
     const int index = SDL_GetWindowDisplayIndex(win);
     SDL_DisplayMode mode{};
+    int scale = 1;
+#if defined(__APPLE__)
+    // Points to pixels, off this window's own density (PublishDisplaySize says why).
+    int ww = 0, wh = 0, pw = 0, ph = 0;
+    SDL_GetWindowSize(win, &ww, &wh);
+    if (SDL_GetRendererOutputSize(ren, &pw, &ph) == 0 && ww > 0 && pw >= ww)
+        scale = (pw + ww / 2) / ww;
+#else
+    (void)ren;
+#endif
     if (index >= 0 && SDL_GetDesktopDisplayMode(index, &mode) == 0 && mode.w > 0 && mode.h > 0)
     {
-        m.screenW = uint32_t(mode.w);
-        m.screenH = uint32_t(mode.h);
+        m.screenW = uint32_t(mode.w * scale);
+        m.screenH = uint32_t(mode.h * scale);
     }
-    m.sizes = UsableSizes(index, m.screenW, m.screenH);
+    m.sizes = UsableSizes(index, m.screenW, m.screenH, scale);
     // Asked about once a second: the OS query is not free, and a drag to another monitor
     // must still change the caps on offer.
     static uint64_t refreshNs = 0;
@@ -2289,7 +2336,7 @@ bool Host_RunLauncher(const std::string& xexPath)
         const uint32_t ticks = SDL_GetTicks();
         if (!looked || ticks - looked > 1000)
         {
-            machine = LauncherMachine(win, pad);
+            machine = LauncherMachine(win, ren, pad);
             installed = gameReady();
             const float scale = SmallWindowScale(SDL_GetWindowDisplayIndex(win),
                                                  SettingsMenu::kLauncherW,
@@ -2581,6 +2628,24 @@ bool Host_WindowInit()
     // and one at 100%, so a logical size means two different pixel counts depending on
     // where the window lands.
     int startW = kDefaultWidth, startH = kDefaultHeight;
+    // The internal resolution a windowed launch opens at, in PIXELS (0 when it does not):
+    // kept so macOS can redo the sizing in points once the window can say its pixel scale.
+    uint32_t openResW = 0, openResH = 0;
+    // Clamp a window size to display 0's usable bounds, aspect kept. The bounds are in
+    // the units SDL sizes windows in (points on macOS), so pass the size in those units.
+    auto fitUsable = [](int& tw, int& th) {
+        SDL_Rect usable{};
+        if (SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w > 0 && usable.h > 0)
+        {
+            const int maxW = usable.w, maxH = std::max(64, usable.h - 48);
+            if (tw > maxW || th > maxH)
+            {
+                const double s = std::min(double(maxW) / tw, double(maxH) / th);
+                tw = std::max(64, int(tw * s) & ~1);
+                th = std::max(64, int(th * s) & ~1);
+            }
+        }
+    };
     // A WINDOWED window opens at the persisted internal resolution (part 108) — the
     // same rule the live apply follows — clamped to display 0's usable bounds with the
     // aspect kept, so a resolution larger than the desktop opens as the largest window
@@ -2618,19 +2683,11 @@ bool Host_WindowInit()
         if (rw && rh)
         {
             int tw = int(rw), th = int(rh);
-            SDL_Rect usable{};
-            if (SDL_GetDisplayUsableBounds(0, &usable) == 0 && usable.w > 0 && usable.h > 0)
-            {
-                const int maxW = usable.w, maxH = std::max(64, usable.h - 48);
-                if (tw > maxW || th > maxH)
-                {
-                    const double s = std::min(double(maxW) / tw, double(maxH) / th);
-                    tw = std::max(64, int(tw * s) & ~1);
-                    th = std::max(64, int(th * s) & ~1);
-                }
-            }
+            fitUsable(tw, th);
             startW = tw;
             startH = th;
+            openResW = rw;
+            openResH = rh;
             fprintf(stderr, "[host] windowed: opening at %dx%d for internal resolution "
                             "%ux%u%s%s\n", startW, startH, rw, rh,
                     resPin ? " (pinned by CW_VK_RES)" : "",
@@ -2665,7 +2722,19 @@ bool Host_WindowInit()
         // with SDL_WINDOW_FULLSCREEN would mode-switch the display to the window's
         // 1280x720 creation size, which is never what "Fullscreen" means today.
     }
+    // macOS RETINA: without ALLOW_HIGHDPI the drawable is the window's size in POINTS, so
+    // on a 2x display the game presented at half the screen's pixels and the compositor
+    // stretched it back up — the frame was soft however high the internal resolution
+    // was set. With it, SDL_Vulkan_GetDrawableSize (which the swapchain already follows)
+    // reports real pixels. macOS only: on Windows and Wayland the flag carries other
+    // DPI semantics this port has not been tested under. CW_NO_HIGHDPI=1 is the control.
+    Uint32 hiDpiFlag = 0;
+#if defined(__APPLE__)
+    if (!getenv("CW_NO_HIGHDPI"))
+        hiDpiFlag = SDL_WINDOW_ALLOW_HIGHDPI;
+#endif
     const Uint32 windowFlags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | modeFlag |
+                               hiDpiFlag |
                                (g_wantVulkanSwapchain ? SDL_WINDOW_VULKAN : 0u) |
                                (getenv("CW_WINDOW_MAXIMIZED") ? SDL_WINDOW_MAXIMIZED : 0u);
     g_window = SDL_CreateWindow("Dead Rising 2: Case West", SDL_WINDOWPOS_CENTERED,
@@ -2704,6 +2773,33 @@ bool Host_WindowInit()
             g_metalLayer = SDL_Metal_GetLayer(view);
         if (!g_metalLayer)
             fprintf(stderr, "[host] SDL_Metal_CreateView failed: %s\n", SDL_GetError());
+    }
+    // A RETINA WINDOW IS SIZED IN POINTS. The size above is the internal resolution in
+    // pixels, and SDL reads it as points, so on a 2x display a saved 1280x720 opened at
+    // 2560x1440 pixels (or clamped to the whole screen) and every frame was upscaled —
+    // not the "window follows the resolution" rule (part 108) that the live apply keeps
+    // (ApplyWindowFollowRes divides by the scale). The scale is only known once the
+    // window exists, so the window is resized here, before its first frame. Skipped when
+    // CW_WINDOW_SIZE / CW_WINDOW_MAXIMIZED pinned it (openResW stays 0 then).
+    if (openResW && openResH && !getenv("CW_WINDOW_SIZE"))
+    {
+        const int pix = WindowPixelScale();
+        if (pix > 1)
+        {
+            int tw = int(openResW) / pix, th = int(openResH) / pix;
+            fitUsable(tw, th);
+            if (tw != startW || th != startH)
+            {
+                SDL_SetWindowSize(g_window, tw, th);
+                SDL_SetWindowPosition(g_window, SDL_WINDOWPOS_CENTERED,
+                                      SDL_WINDOWPOS_CENTERED);
+                fprintf(stderr, "[host] windowed: %dx%d points at %dx pixel scale for "
+                                "internal resolution %ux%u\n",
+                        tw, th, pix, openResW, openResH);
+                startW = tw;
+                startH = th;
+            }
+        }
     }
 #endif
 
