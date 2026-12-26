@@ -1150,7 +1150,9 @@ def main():
     so_writers = 0
     already_local = 0
     nfunc = 0
-    accepted = {} if args.no_accept else load_accepted()
+    # Only the entries accepted for a group being checked. An option that does not use
+    # the list (skip_msr) does not need its tripwires either.
+    accepted = {} if args.no_accept else {n: g for n, g in load_accepted().items() if g & set(groups)}
     accepted_hits = defaultdict(int)
     listing = defaultdict(int)   # (name, kind) -> unit mask
     by_unit = {"H1": defaultdict(list), "H2": defaultdict(list)}
