@@ -346,6 +346,10 @@ SettingsMenu::Machine Host_PanelMachine();
 bool Host_DebugOverlayRender(std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height,
                              uint32_t& x, uint32_t& y, uint32_t& baseW, uint32_t& baseH);
 
+// The refresh rate of the display the window is on, in whole Hz (0 = not known yet).
+// Re-read once a second by the window thread; safe to call from any thread.
+int Host_DisplayRefreshHz();
+
 // Host-rendered replacement for the retail build's missing blue debug-menu layer.
 // The labels still come from the genuine guest cDebugMenu nodes.
 void Host_DebugMenuSetItems(const std::vector<std::string>& items);

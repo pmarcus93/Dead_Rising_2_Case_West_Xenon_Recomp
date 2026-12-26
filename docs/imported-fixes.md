@@ -2110,3 +2110,33 @@ Y shows nothing in the control runs either, because the runtime has no device pi
 pictures prove that the prompts are hidden, not that the button is blocked.
 
 **Owed:** Windows and Linux.
+
+## §30: Frame times can be seen and logged (Case Zero #16, #24, part of #50), 2026-12-26
+
+| | |
+|---|---|
+| **From** | `a0af8e6` (the graph), `6c48209` and `d20541b` (the log), `c403d9a` (the frame trace's new columns), `9a066ed` (thread CPU time on a Mac), one helper of `48bd173` |
+| **Change** | F6 shows a graph of the time between frames. `CW_PACING_LOG=<file>` writes the same samples: a P line per present, a D line per completed present wait, an X line when a wait times out |
+| **Files** | `runtime/host/pacing_graph.*`, `vk_renderer.cpp`, `window.cpp`, `vd.*`, `file_imports.cpp`, `guest_thread.cpp`, `tools/title_bench.py` |
+| **Controls** | `CW_VK_NO_PRESENT_WAIT=1` leaves the present wait out, and the samples are then present calls. `CW_PACING_GRAPH=1` starts with the graph shown |
+
+**On macOS these are not display times.** Case Zero measured that MoltenVK completes the present wait
+when the GPU has finished, not when the frame is shown. Judge pacing there with `CW_VK_PACE_TRACE` (§31).
+
+**What differs from Case Zero:**
+
+* There is no name for the engine's state here, so every P line ends in `?`. `title_bench.py` finds the
+  title screen by its draws instead: about 135 a frame while it loads, 730 or more on the title.
+* There is no `CW_SETTINGS_FILE`. `title_bench.py --settings` copies the file into a save folder of the
+  run's own.
+* The graph uses the font the menus already share.
+
+`CW_VK_FRAME_TRACE` rows gain six columns: `nowNs`, `mainCpuUs`, `guestDrawCpuUs`, `fileReads`,
+`fileKB` and `fileUs`. They split a long frame into busy, reading or waiting.
+
+**Checked on an M4 Pro, macOS, 1280x720, 30 fps cap, MSAA off:** build and smoke; title 49 s and crowd
+115 s (peak 3,956 draws) with the graph and the log on, 0 guest faults, 0 missing shaders,
+`truncated=0`. `title_bench.py` scores the title's log. The graph was drawn from sample data and looked
+at; the F6 key itself was not pressed.
+
+**Owed:** F6 in play, Windows and Linux.

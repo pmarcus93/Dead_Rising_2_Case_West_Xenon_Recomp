@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Title-screen frame pacing benchmark: boot, idle at the title, score what the F6 graph saw.
 
-NOT USABLE IN CASE WEST YET. This is Case Zero's tool with the names changed. It needs
-CW_PACING_LOG, which this port does not have; tools/crowd_bench.py uses its helpers. Every
-number and scene below was measured on CASE ZERO. The title screen here draws about 750.
+Case Zero's tool. The numbers and scenes below were measured on CASE ZERO unless they say
+otherwise. The title screen here draws about 750. tools/crowd_bench.py uses its helpers.
+
+ON MACOS THE "DISPLAY" INTERVALS ARE NOT DISPLAY TIMES: MoltenVK completes present_wait when
+the GPU has finished, not when the frame is shown. Judge pacing there with CW_VK_PACE_TRACE.
 
 WHY THIS EXISTS. Every frame-time route this port owns needs a load and scripted input
 (the DebugJump recipe, tools/part80_crowdroute.sh), which makes a pacing check a several-
@@ -27,18 +29,17 @@ frame rate and percentiles (speed). With no known refresh the graph's rule is "w
 1 ms of the median", and this script uses the same rule there.
 
 WHERE THE NUMBERS COME FROM. The runtime's CW_PACING_LOG writes every sample the F6 graph
-is fed: one P line per present call (frame, draws, the engine state) and, where
+is fed: one P line per present call (frame, draws; no engine state here) and, where
 VK_KHR_present_wait is on, one D line per present reaching the display. The display
 interval is what the graph plots and what this script scores; with present_wait off both
 fall back to present-call (CPU) intervals and say so, because a capped game calls present
 on a steady beat and a CPU line can be flat over a display that judders. The run window
-starts `--warmup` seconds after the engine enters FrontEnd (the transition itself has a
-48-draw frame and a 55 ms hitch that are the load, not the title) and lasts `--seconds`.
+starts `--warmup` seconds after the title scene first draws and lasts `--seconds`.
 
 THE RUN IS YOUR OWN CONFIGURATION. Resolution, cap, VSync, MSAA, MetalFX and window mode
-come from cw_settings.txt (or `--settings FILE`, passed as CW_SETTINGS_FILE); the script
-sets only CW_PACING_GRAPH=1 (the F6 graph is shown for the whole run), CW_PACING_LOG and
-CW_SPEEDRUN_TRACE (to see FrontEnd), plus whatever `--env` adds. The settings in force are
+come from your cw_settings.txt (or `--settings FILE`, copied into a CW_SAVE_DIR of the run's
+own, so your saves are not touched); the script sets only CW_PACING_GRAPH=1 (the F6 graph is
+shown for the whole run) and CW_PACING_LOG, plus whatever `--env` adds. The settings in force are
 read back from the run's log into the summary, so two summaries that disagree about the
 configuration say so. Leave the machine alone during a run: focus changes and input are
 not part of the benchmark.
@@ -87,8 +88,16 @@ import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-FRONTEND_MARK = "state -> FrontEnd"
-STATE = "FrontEnd"
+# This port has no name for the engine's state (every P line says "?"), so the title screen
+# is found by its draws: a run with no input goes from about 135 draws a frame, while it
+# loads, to 730 or more once the title's 3D scene is up, and stays there.
+TITLE_DRAWS = 500
+
+
+def title_presents(presents):
+    """The presents from the first one of the title's scene on."""
+    first = next((i for i, r in enumerate(presents) if r["draws"] >= TITLE_DRAWS), None)
+    return [] if first is None else presents[first:]
 
 
 # --------------------------------------------------------------------------- running
@@ -134,10 +143,13 @@ def run_once(args, run_dir, extra_env):
     env.update({
         "CW_PACING_GRAPH": "1",
         "CW_PACING_LOG": str(pacing_path),
-        "CW_SPEEDRUN_TRACE": "1",
     })
     if args.settings:
-        env["CW_SETTINGS_FILE"] = str(Path(args.settings).resolve())
+        # There is no CW_SETTINGS_FILE in this port: settings live beside the saves.
+        save = run_dir / "save"
+        save.mkdir(exist_ok=True)
+        (save / "cw_settings.txt").write_text(Path(args.settings).read_text())
+        env["CW_SAVE_DIR"] = str(save.resolve())
     env.update(extra_env)
 
     exe = Path(args.exe).resolve()
@@ -149,24 +161,17 @@ def run_once(args, run_dir, extra_env):
         try:
             t_start = time.monotonic()
             t_frontend = None
-            pos, tail = 0, b""   # read the log incrementally: it grows to megabytes
             while t_frontend is None:
                 if proc.poll() is not None:
                     raise RuntimeError(f"the game exited (code {proc.returncode}) before "
                                        f"the title screen; see {log_path}")
                 if time.monotonic() - t_start > args.boot_timeout:
-                    raise RuntimeError(f"no FrontEnd within {args.boot_timeout} s (a first "
+                    raise RuntimeError(f"no title screen within {args.boot_timeout} s (a first "
                                        f"run builds the shader cache: raise --boot-timeout); "
                                        f"see {log_path}")
                 time.sleep(0.25)
-                with open(log_path, "rb") as f:
-                    f.seek(pos)
-                    chunk = f.read()
-                pos += len(chunk)
-                # Keep the previous read's tail: the mark can straddle two reads.
-                if FRONTEND_MARK.encode() in tail + chunk:
+                if pacing_path.exists() and title_presents(parse_pacing(pacing_path)[0]):
                     t_frontend = time.monotonic()
-                tail = (tail + chunk)[-len(FRONTEND_MARK):]
             print(f"[bench] {run_dir.name}: title screen after "
                   f"{t_frontend - t_start:.1f} s; scoring {args.seconds} s after a "
                   f"{args.warmup} s warmup")
@@ -188,7 +193,7 @@ def run_once(args, run_dir, extra_env):
         "warmup_s": args.warmup,
         "seconds": args.seconds,
         "env": extra_env,
-        "settings_file": env.get("CW_SETTINGS_FILE", ""),
+        "settings_file": str(args.settings or ""),
         "when": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     (run_dir / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -309,11 +314,10 @@ def analyze_run(run_dir):
     seconds = float(meta.get("seconds", 60))
 
     presents, display, resets = parse_pacing(run_dir / "pacing.log")
-    title = [r for r in presents if r["state"] == STATE]
+    title = title_presents(presents)
     if not title:
-        states = sorted({r["state"] for r in presents})
-        raise RuntimeError(f"{run_dir}: no present tagged {STATE} (states seen: {states}). "
-                           f"'?' only means the speedrun block is off (CW_SPEEDRUN_BLOCK=0)")
+        raise RuntimeError(f"{run_dir}: no frame reached {TITLE_DRAWS} draws, so the title "
+                           f"screen never came up")
     t0 = title[0]["t"] + warmup_ms
     t1 = t0 + seconds * 1000
     win = [r for r in title if t0 <= r["t"] < t1]

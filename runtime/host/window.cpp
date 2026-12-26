@@ -170,6 +170,7 @@ void Host_DebugMenuSetVisible(bool) {}
 bool Host_DebugMenuConsumeAction(uint32_t&, int32_t&) { return false; }
 bool Host_DebugOverlayRender(std::vector<uint8_t>&, uint32_t&, uint32_t&, uint32_t&,
                             uint32_t&, uint32_t&, uint32_t&) { return false; }
+int Host_DisplayRefreshHz() { return 0; }
 bool Host_VulkanSwapchainWanted() { return false; }
 std::vector<const char*> Host_VulkanInstanceExtensions() { return {}; }
 bool Host_VulkanCreateSurface(void*, uint64_t*) { return false; }
@@ -215,6 +216,7 @@ CzPadLayout Host_PadLayout()
 #include "../kernel/xlive_overlay_glue.h"
 #include "png_icon.h"
 #include "settings.h"
+#include "pacing_graph.h"
 #include "settings_menu.h"
 #include "ui_font.h"
 #include "ui_strings.h"
@@ -362,6 +364,12 @@ std::vector<std::pair<uint32_t, uint32_t>> UsableSizes(int index, uint32_t scree
     return sizes;
 }
 
+// The refresh rate of the display the window sits on, for the F6 pacing graph's guide
+// lines (host/pacing_graph.h). SDL2 reports it as a whole number of Hz (a 59.94 Hz panel
+// reads 59 or 60), which is close enough to place a guide line. Published here, on the
+// window thread, so the renderer reads an atomic and never calls SDL.
+std::atomic<int> g_displayRefreshHz{ 0 };
+
 void PublishDisplaySize()
 {
     if (!g_window)
@@ -371,6 +379,8 @@ void PublishDisplaySize()
     if (index < 0 || SDL_GetDesktopDisplayMode(index, &mode) != 0 || mode.w <= 0 ||
         mode.h <= 0)
         return;
+    g_displayRefreshHz.store(mode.refresh_rate > 0 ? mode.refresh_rate : 0,
+                             std::memory_order_relaxed);
     const uint32_t ow = g_displayW.exchange(uint32_t(mode.w), std::memory_order_acq_rel);
     const uint32_t oh = g_displayH.exchange(uint32_t(mode.h), std::memory_order_acq_rel);
     if (ow != uint32_t(mode.w) || oh != uint32_t(mode.h))
@@ -1170,6 +1180,7 @@ HostPadState ReadKeyboard()
     static bool f7WasDown = false;
     static bool f8WasDown = false;
     static bool f9WasDown = false;
+    static bool f6WasDown = false;
     if (g_keyboardFocus)
     {
         const uint8_t* keys = SDL_GetKeyboardState(nullptr);
@@ -1196,6 +1207,11 @@ HostPadState ReadKeyboard()
             BugReport_Request("F9", 1);
         }
         f9WasDown = f9Down;
+        // F6: the frame pacing graph (host/pacing_graph.h).
+        const bool f6Down = keys[SDL_SCANCODE_F6] != 0;
+        if (f6Down && !f6WasDown)
+            PacingGraph::Toggle();
+        f6WasDown = f6Down;
         if (f2Down && !f2WasDown)
             g_debugJumpPressed.store(true, std::memory_order_release);
         f2WasDown = f2Down;
@@ -3569,6 +3585,11 @@ void Host_WindowRun()
             SDL_SetWindowTitle(g_window, title);
         }
     }
+}
+
+int Host_DisplayRefreshHz()
+{
+    return g_displayRefreshHz.load(std::memory_order_relaxed);
 }
 
 #endif // CW_HAVE_SDL

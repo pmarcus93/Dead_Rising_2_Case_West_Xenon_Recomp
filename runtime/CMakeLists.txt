@@ -393,6 +393,7 @@ add_executable(cw_runtime
     host/stfs_extract.cpp            # release E (§2.3 step 2): the in-process unpack
     host/overlay_gen.cpp             # release §0: first-run KB/M overlay generation
     gpu/d3d_draw_stub.cpp
+    host/pacing_graph.cpp            # the F6 frame pacing graph and CW_PACING_LOG (Case Zero #16, #24)
     host/settings.cpp                # the Visuals panel's persistent store (imported from Case Zero part 60)
     host/settings_menu.cpp           # the rows the launcher and the in-game panel share
     host/settings_menu_draw.cpp      # where they are drawn and clicked

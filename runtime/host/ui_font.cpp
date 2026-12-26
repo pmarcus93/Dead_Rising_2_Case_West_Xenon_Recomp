@@ -60,6 +60,8 @@ const char* UiGlyph(char c)
         case '+': return "00000001000010011111001000010000000";
         case '*': return "00000010101011100111010101000000000";
         case ',': return "00000000000000000000000000110000100";
+        // For the pacing graph's percentages (host/pacing_graph.cpp).
+        case '%': return "11001110100001000100010000101110011";
         default:  return nullptr;
     }
 }
