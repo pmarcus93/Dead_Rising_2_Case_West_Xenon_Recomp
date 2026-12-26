@@ -171,6 +171,7 @@ bool Host_DebugMenuConsumeAction(uint32_t&, int32_t&) { return false; }
 bool Host_DebugOverlayRender(std::vector<uint8_t>&, uint32_t&, uint32_t&, uint32_t&,
                             uint32_t&, uint32_t&, uint32_t&) { return false; }
 int Host_DisplayRefreshHz() { return 0; }
+uint64_t Host_DisplayRefreshNs() { return 0; }
 bool Host_VulkanSwapchainWanted() { return false; }
 std::vector<const char*> Host_VulkanInstanceExtensions() { return {}; }
 bool Host_VulkanCreateSurface(void*, uint64_t*) { return false; }
@@ -223,6 +224,10 @@ CzPadLayout Host_PadLayout()
 #include "../cpu/native_kbm.h"
 #include "first_run.h"
 #include "stfs_extract.h"
+#include "display_refresh.h"
+#include "refresh_caps.h"
+#include "../gpu/vd.h"
+#include <SDL_syswm.h>
 #include <filesystem>
 #include <fstream>
 
@@ -369,6 +374,59 @@ std::vector<std::pair<uint32_t, uint32_t>> UsableSizes(int index, uint32_t scree
 // reads 59 or 60), which is close enough to place a guide line. Published here, on the
 // window thread, so the renderer reads an atomic and never calls SDL.
 std::atomic<int> g_displayRefreshHz{ 0 };
+// The EXACT period, for the refresh-aware frame caps (Host_DisplayRefreshNs).
+std::atomic<uint64_t> g_displayRefreshNs{ 0 };
+
+// Best source first: the presentation engine's own period (exact, and it follows the
+// swapchain's display), the OS's rational refresh, SDL's whole Hz. Published only on a
+// change above 0.1% (VK_EXT_present_timing's period is measured and wobbles in the 5th
+// digit), and each change re-snaps a settings-file cap (Vd_DisplayRefreshChanged).
+// The exact refresh of any window's display from the OS, else SDL's whole Hz: the
+// launcher's (which has no swapchain to ask) and the game window's fallback.
+uint64_t WindowRefreshNs(SDL_Window* w, int* sdlHzOut = nullptr)
+{
+    if (!w)
+        return 0;
+    SDL_SysWMinfo wm;
+    SDL_VERSION(&wm.version);
+    void* native = nullptr;
+#if defined(_WIN32)
+    if (SDL_GetWindowWMInfo(w, &wm))
+        native = wm.info.win.window;
+#endif
+    if (const uint64_t ns = DisplayRefresh_OsPeriodNs(native))
+        return ns;
+    SDL_DisplayMode mode{};
+    const int index = SDL_GetWindowDisplayIndex(w);
+    if (index >= 0 && SDL_GetDesktopDisplayMode(index, &mode) == 0 && mode.refresh_rate > 0)
+    {
+        if (sdlHzOut)
+            *sdlHzOut = mode.refresh_rate;
+        return 1'000'000'000ull / uint64_t(mode.refresh_rate);
+    }
+    return 0;
+}
+
+void PublishDisplayRefresh(int sdlHz)
+{
+    (void)sdlHz;
+    uint64_t ns = VkRenderer_PresentRefreshNs();
+    const char* src = "the presentation engine";
+    if (!ns)
+    {
+        int wholeHz = 0;
+        ns = WindowRefreshNs(g_window, &wholeHz);
+        src = wholeHz ? "SDL (whole Hz, approximate)" : "the OS";
+    }
+    const uint64_t old = g_displayRefreshNs.load(std::memory_order_relaxed);
+    const uint64_t d = ns > old ? ns - old : old - ns;
+    if (!ns || (old && d * 1000 <= old))
+        return;
+    g_displayRefreshNs.store(ns, std::memory_order_relaxed);
+    fprintf(stderr, "[refresh] display refresh %.3f Hz (%.4f ms) from %s%s\n",
+            1e9 / double(ns), double(ns) / 1e6, src, old ? " — changed" : "");
+    Vd_DisplayRefreshChanged(ns);
+}
 
 void PublishDisplaySize()
 {
@@ -381,6 +439,7 @@ void PublishDisplaySize()
         return;
     g_displayRefreshHz.store(mode.refresh_rate > 0 ? mode.refresh_rate : 0,
                              std::memory_order_relaxed);
+    PublishDisplayRefresh(mode.refresh_rate);
     const uint32_t ow = g_displayW.exchange(uint32_t(mode.w), std::memory_order_acq_rel);
     const uint32_t oh = g_displayH.exchange(uint32_t(mode.h), std::memory_order_acq_rel);
     if (ow != uint32_t(mode.w) || oh != uint32_t(mode.h))
@@ -1917,6 +1976,17 @@ SettingsMenu::Machine LauncherMachine(SDL_Window* win, bool pad)
         m.screenH = uint32_t(mode.h);
     }
     m.sizes = UsableSizes(index, m.screenW, m.screenH);
+    // Asked about once a second: the OS query is not free, and a drag to another monitor
+    // must still change the caps on offer.
+    static uint64_t refreshNs = 0;
+    static uint32_t readAt = 0;
+    const uint32_t now = SDL_GetTicks();
+    if (!refreshNs || now - readAt >= 1000)
+    {
+        refreshNs = WindowRefreshNs(win);
+        readAt = now;
+    }
+    m.refreshNs = refreshNs;
     return m;
 }
 
@@ -3028,6 +3098,7 @@ SettingsMenu::Machine Host_PanelMachine()
     m.padLayout = Host_PadLayout();
     m.padDetected = CzPadLayout(g_detectedLayout.load(std::memory_order_relaxed));
     Host_DisplaySize(&m.screenW, &m.screenH);
+    m.refreshNs = Host_DisplayRefreshNs();
     {
         std::lock_guard<std::mutex> lock(g_displayModesMutex);
         m.sizes = g_displayModes;
@@ -3590,6 +3661,11 @@ void Host_WindowRun()
 int Host_DisplayRefreshHz()
 {
     return g_displayRefreshHz.load(std::memory_order_relaxed);
+}
+
+uint64_t Host_DisplayRefreshNs()
+{
+    return g_displayRefreshNs.load(std::memory_order_relaxed);
 }
 
 #endif // CW_HAVE_SDL

@@ -69,6 +69,7 @@ struct Machine
     CzPadLayout padLayout = CzPadLayout::Xbox;   // and whose: Host_PadLayout(), never Auto
     CzPadLayout padDetected = CzPadLayout::Auto; // the pad plugged in; Auto = none
     uint32_t screenW = 0, screenH = 0;                    // 0 = unknown
+    uint64_t refreshNs = 0;      // the screen's refresh period (host/refresh_caps.h)
     std::vector<std::pair<uint32_t, uint32_t>> sizes;     // the Resolution row's list
     uint32_t runningW = 0, runningH = 0;                  // 0 in the launcher
     int runningMsaa = 0;         // sample count this run renders with, 0 in the launcher

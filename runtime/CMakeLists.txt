@@ -349,6 +349,7 @@ add_executable(cw_runtime
     cpu/fence_wait.cpp               # Case Zero part 107 (imported part 11): the Draw Thread fence wait parked on a futex — addresses re-derived here
     cpu/rumble_guest.cpp             # Case Zero part 108 (imported part 11): the rumble tick at 30 Hz (CW_RUMBLE_TICK_HZ) + the probe (CW_RUMBLE_TRACE) — addresses re-derived here
     cpu/havok_threads.cpp            # Case Zero part 118 (imported part 12): the Havok worker count (CW_HAVOK_WORKERS) — addresses re-derived here
+    cpu/refresh_rate_sync.cpp        # the game's cached refresh rate follows a live cap change (CW_NO_REFRESH_SYNC=1); address re-derived here
     cpu/storage_device_button.cpp    # the console's storage device prompts stay hidden (CW_STORAGE_DEVICE_BUTTON=1 shows them)
     cpu/leaderboard_flush.cpp        # Case Zero 8f23fb6 (imported 2026-09-17): the PP board flush timer 360 s -> 2 s (CW_LEADERBOARD_FLUSH_S) + its trace — five addresses and both struct offsets re-derived here (board 0, not 1)
     cpu/shader_pool.cpp              # 2026-10-12 (DR2 modding toolkit, phase 15): the shader constant set pool grown for mods (CW_NO_SHADER_POOL_GROWTH) — Case Zero's module, addresses re-derived here
@@ -379,6 +380,8 @@ add_executable(cw_runtime
     gpu/vd.cpp
     gpu/pm4.cpp
     gpu/pump_split.cpp               # Case Zero part 117 (imported part 12): the PM4 pump on two cores (CW_PUMP_SPLIT)
+    host/refresh_caps.cpp            # frame caps the screen can show (Case Zero #23)
+    host/display_refresh.cpp         # the exact refresh period, from the OS (Windows)
     gpu/present_pacing.cpp           # present pacing arithmetic, whole and fractional cadence (Case Zero #22, #50)
     # gpu/parallel_record.cpp — part 7's per-range secondaries + deferred replay, PARKED
     # (part 8): superseded by Case Zero's part-89 recorder ("resolve serial, record
@@ -752,7 +755,7 @@ endif()
 add_executable(settings_menu_test EXCLUDE_FROM_ALL
     ${CMAKE_CURRENT_SOURCE_DIR}/../tools/settings_menu_test.cpp
     host/settings_menu.cpp host/settings_menu_draw.cpp host/settings.cpp
-    host/ui_strings.cpp host/ui_font.cpp)
+    host/refresh_caps.cpp host/ui_strings.cpp host/ui_font.cpp)
 target_include_directories(settings_menu_test PRIVATE host)
 
 # miniz (thirdparty/miniz, public domain): only the deflate + PNG-writing half is wanted.
@@ -798,3 +801,10 @@ add_executable(present_pacing_test
     ${CMAKE_CURRENT_SOURCE_DIR}/../tools/present_pacing_test.cpp
     gpu/present_pacing.cpp)
 target_include_directories(present_pacing_test PRIVATE gpu)
+
+# THE REFRESH-AWARE CAPS' CHECK (tools/refresh_caps_test.cpp): the rung lists, the snap
+# and the menu stepping. Exit 1 = a prediction failed.
+add_executable(refresh_caps_test
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/refresh_caps_test.cpp
+    host/refresh_caps.cpp)
+target_include_directories(refresh_caps_test PRIVATE host)

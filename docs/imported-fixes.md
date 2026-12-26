@@ -2187,3 +2187,38 @@ twice a second, because the wanted size is in pixels and the surface comes back 
 window of Case Zero, not imported yet, is the likely fix.
 
 **Owed:** switching VSync off and on during play, play with a pad, Windows, Linux, other refresh rates.
+
+## §32: The menu offers only caps the screen can show (Case Zero #23, #10), 2026-12-26
+
+| | |
+|---|---|
+| **From** | `fcbc495` (the caps), `b91025c` (the live change) |
+| **Change** | FRAME CAP offers OFF and the refresh rate divided by a whole number, down to 20 fps. On 120 Hz: 20, 24, 30, 40, 60, 120. A cap changed in play also updates the refresh rate the game keeps |
+| **Why** | A cap that does not divide the refresh rate cannot hold every frame equally long |
+| **Files** | `runtime/host/refresh_caps.*`, `display_refresh.*`, `settings_menu.cpp`, `settings.cpp`, `window.cpp`, `runtime/gpu/vd.cpp`, `runtime/cpu/refresh_rate_sync.*`, `tools/refresh_caps_test.cpp` |
+| **Control** | `CW_NO_REFRESH_SYNC=1` leaves the game's rate as it was at launch |
+
+A saved cap that does not fit runs at the nearest one that does, and the log says so. The file is not
+rewritten, so the old cap comes back on the old screen. A tie goes to the lower cap: 90 on 120 Hz is 60.
+`CW_FPS_CAP` and `CW_VBLANK_MS` are never moved.
+
+The addresses are this game's own:
+
+| | Case Zero | here | how it was matched |
+|---|---|---|---|
+| Display setup | `8284CA80` | `825BFEE8` | calls `VdQueryVideoMode`, adds 0.5 and stores the rate at device `+21764` |
+| Swap scheduler | `82841878` | `825BE690` | reads `+21764`, works out how much of the refresh has passed and may add a tick. Not hooked |
+
+**What differs from Case Zero:** its `pc_options.cpp` part is in `settings_menu.cpp` here, as in its own
+later menu, and `settings_menu_test.cpp` checks the caps on 120 Hz.
+
+**Checked on an M4 Pro, macOS, 120 Hz, in a window, VSync on:**
+
+* `refresh_caps_test`, `settings_menu_test` and `present_pacing_test` pass.
+* Title screen, cap changed in Options > Visuals from 30 to 24 and back: the game ran at 24.0 and then 30.0
+  fps, and the log shows `[refresh] guest refresh rate 60 -> 48 Hz` and `48 -> 60 Hz`. With
+  `CW_NO_REFRESH_SYNC=1` it says the rate was left as it was. No difference in speed was looked for there.
+* A settings file with `fps_cap=90` ran at 60 and still said 90 afterwards.
+* Crowd level, 114 s at 30 fps (peak 4,246 draws): 0 guest faults, 0 missing shaders, `truncated=0`.
+
+**Owed:** a real screen at another refresh rate, moving the window between screens, Windows, Linux.

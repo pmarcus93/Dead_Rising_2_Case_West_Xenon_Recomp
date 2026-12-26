@@ -82,6 +82,7 @@ static Machine Screen(uint32_t w, uint32_t h, bool inGame)
     m.inGame = inGame;
     m.screenW = w;
     m.screenH = h;
+    m.refreshNs = 1'000'000'000ull / 120;
     for (int i = 0; i < kStandardResCount; ++i)
         if (kStandardRes[i][0] <= w && kStandardRes[i][1] <= h)
             m.sizes.emplace_back(kStandardRes[i][0], kStandardRes[i][1]);
@@ -207,15 +208,15 @@ static void Values()
               std::string(RowName(r)) + ": Enter at the top stays at " + top);
     }
 
-    // Every cap the file may hold is on the ladder. The old launcher had four of the seven,
-    // and one step from any other put it back to 30 or OFF.
+    // On 120 Hz: a saved cap reads as the nearest one the refresh divides (90 is
+    // halfway, and a tie goes to the lower cap), and OFF stays OFF.
     std::string ladder;
     for (const char* cap : { "0", "30", "60", "90", "120", "240", "480" })
     {
         Load(std::string("fps_cap=") + cap + "\n");
         ladder += Value(Row::FrameCap, m) + " ";
     }
-    Check(ladder == "OFF 30 60 90 120 240 480 ", "every frame cap reads as saved: " + ladder);
+    Check(ladder == "OFF 30 60 60 120 120 120 ", "a saved cap reads as the screen can show it: " + ladder);
 
     // Every row, both directions, as far as it goes and one more.
     Load("");

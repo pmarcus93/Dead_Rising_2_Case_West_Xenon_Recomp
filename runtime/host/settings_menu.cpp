@@ -7,6 +7,7 @@
 #include <mutex>
 #include <utility>
 
+#include "refresh_caps.h"
 #include "settings.h"
 #include "ui_font.h"
 #include "ui_strings.h"
@@ -97,18 +98,6 @@ int LanguageIndex(int id)
     return 0;
 }
 
-// The caps the vblank timer lands on exactly (ValidFpsCap, settings.cpp), OFF first: right
-// means more to do for the machine, and OFF is where a fresh install is.
-constexpr int kCaps[] = { 0, 30, 60, 90, 120, 240, 480 };
-constexpr int kCapCount = int(sizeof(kCaps) / sizeof(kCaps[0]));
-int CapIndex(int fps)
-{
-    for (int i = 0; i < kCapCount; ++i)
-        if (kCaps[i] == fps)
-            return i;
-    return 0;
-}
-
 struct Range
 {
     int lo, hi, step;
@@ -120,7 +109,6 @@ Range RangeOf(Row r, const Machine& m)
     {
         case Row::DisplayMode:      return { 0, Settings_DisplayModeCount() - 1, 1, true };
         case Row::VSync:            return { 0, 1, 1, true };
-        case Row::FrameCap:         return { 0, kCapCount - 1, 1, false };
         case Row::PadLayout:        return { 0, 3, 1, true };
         case Row::Subtitles:        return { 0, 5, 1, true };
         // Degrees from the game's own camera (part 61).
@@ -142,7 +130,6 @@ int Get(Row r, const Machine& m)
     {
         case Row::DisplayMode:      return int(Settings_DisplayMode());
         case Row::VSync:            return Settings_VSync() ? 1 : 0;
-        case Row::FrameCap:         return CapIndex(Settings_FpsCap());
         case Row::PadLayout:        return int(Settings_PadLayout());
         case Row::Subtitles:        return LanguageIndex(Settings_Language());
         case Row::FieldOfView:      return Settings_Fov();
@@ -164,7 +151,6 @@ void Set(Row r, int v)
     {
         case Row::DisplayMode:      Settings_SetDisplayMode(CzDisplayMode(v)); break;
         case Row::VSync:            Settings_SetVSync(v != 0); break;
-        case Row::FrameCap:         Settings_SetFpsCap(kCaps[v]); break;
         case Row::PadLayout:        Settings_SetPadLayout(CzPadLayout(v)); break;
         case Row::Subtitles:        Settings_SetLanguage(kLanguageIds[v]); break;
         case Row::FieldOfView:      Settings_SetFov(v); break;
@@ -184,7 +170,6 @@ int Default(Row r)
     {
         case Row::DisplayMode:      return int(d.displayMode);
         case Row::VSync:            return d.vsync ? 1 : 0;
-        case Row::FrameCap:         return CapIndex(d.fpsCap);
         case Row::PadLayout:        return int(d.padLayout);
         case Row::Subtitles:        return LanguageIndex(d.language);
         case Row::FieldOfView:      return d.fov;
@@ -209,17 +194,18 @@ std::string Text(Row r, int v)
         case Row::PadLayout: return Settings_PadLayoutName(CzPadLayout(v));
         case Row::Subtitles: return kLanguageNames[std::clamp(v, 0, 5)];
         case Row::Shadows: return UiText(kShadow[std::clamp(v, 0, 5)]);
-        case Row::FrameCap:
-            if (!kCaps[std::clamp(v, 0, kCapCount - 1)])
-                return UiText(UiStr::Off);
-            snprintf(buf, sizeof buf, "%d", kCaps[std::clamp(v, 0, kCapCount - 1)]);
-            return buf;
         case Row::Msaa: return v == 0 ? UiText(UiStr::Off) : v == 1 ? "2X" : "4X";
         case Row::FieldOfView: snprintf(buf, sizeof buf, v ? "%+d" : "%d", v); return buf;
         case Row::ShadowBias: snprintf(buf, sizeof buf, "%.2f", v * 0.01); return buf;
         case Row::ZombieDetail: snprintf(buf, sizeof buf, "%.1f", v * 0.1); return buf;
         default: snprintf(buf, sizeof buf, "%d", v); return buf;
     }
+}
+
+// OFF, then the caps this screen's refresh divides (host/refresh_caps.h).
+std::string CapText(int cap, const Machine& m)
+{
+    return cap ? RefreshCaps::MenuLabel(cap, m.refreshNs) : UiText(UiStr::Off);
 }
 
 // ---- Resolution ------------------------------------------------------------------------
@@ -299,6 +285,11 @@ bool CanStep(Row r, int dir, const Machine& m, const Cursor& c)
         uint32_t w, h;
         return NextSize(m, c, dir, w, h);
     }
+    if (r == Row::FrameCap)
+    {
+        const int cap = Settings_FpsCap();
+        return CapText(RefreshCaps::Step(cap, m.refreshNs, dir, false), m) != CapText(cap, m);
+    }
     const Range g = RangeOf(r, m);
     const int v = Get(r, m);
     return g.wraps || (dir > 0 ? v < g.hi : v > g.lo);
@@ -314,6 +305,11 @@ bool Step(Row r, int dir, const Machine& m, Cursor& c)
     {
         uint32_t w = 0, h = 0;
         return NextSize(m, c, dir, w, h) && PutSize(m, c, w, h);
+    }
+    if (r == Row::FrameCap)
+    {
+        Settings_SetFpsCap(RefreshCaps::Step(Settings_FpsCap(), m.refreshNs, dir, false));
+        return true;
     }
     const Range g = RangeOf(r, m);
     int v = Get(r, m) + dir * g.step;
@@ -335,6 +331,13 @@ bool Reset(Row r, const Machine& m, Cursor& c)
         uint32_t w = d.resW, h = d.resH;
         Settings_FitInternalRes(w, h, m.screenW, m.screenH);
         return PutSize(m, c, w, h);
+    }
+    if (r == Row::FrameCap)
+    {
+        if (Settings_FpsCap() == Settings_Defaults().fpsCap)
+            return false;
+        Settings_SetFpsCap(Settings_Defaults().fpsCap);
+        return true;
     }
     if (Get(r, m) == Default(r))
         return false;
@@ -500,6 +503,11 @@ View Look(Row r, const Machine& m, const Cursor& c)
         else if (m.screenW)
             state = Format(UiText(UiStr::ScreenIs), SizeText(m.screenW, m.screenH));
     }
+    else if (r == Row::FrameCap)
+    {
+        v.value = CapText(Settings_FpsCap(), m);
+        standard = CapText(Settings_Defaults().fpsCap, m);
+    }
     else
     {
         const int now = Get(r, m);
@@ -617,7 +625,8 @@ Outcome Press(uint32_t button, const Machine& m, Cursor& c)
 
 bool Repeats(Row r, const Machine& m)
 {
-    return r == Row::Resolution || (r != Row::Count && !RangeOf(r, m).wraps);
+    return r == Row::Resolution || r == Row::FrameCap ||
+           (r != Row::Count && !RangeOf(r, m).wraps);
 }
 
 // Moving to another row and changing a value never happen in one press: a diagonal on a
