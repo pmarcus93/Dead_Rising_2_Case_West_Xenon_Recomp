@@ -9,7 +9,6 @@
 
 #include "settings.h"
 #include "ui_font.h"
-#include "ui_font.h"
 #include "ui_strings.h"
 
 namespace SettingsMenu
