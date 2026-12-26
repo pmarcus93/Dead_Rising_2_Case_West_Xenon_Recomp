@@ -2173,11 +2173,13 @@ an arm. Only stretches with real display times are scored. "Wait" is from the pr
 | 30 | pacing off | 950 | 99.8% | 14.1 ms |
 | 30 | `CW_VK_PACE_LOW_LATENCY=0` | 800 | 99.6% | 33.6 ms |
 | 30 | **default** | 1,000 | 99.7% | 15.7 ms |
+| 40 | pacing off | 1,100 | 4.5% (mostly 2 and 4 refreshes) | 15.8 ms |
+| 40 | **default** | 1,100 | 99.8% | 15.0 ms |
 | 60 | pacing off | 400 | 0.8% (mostly 1.5 and 2.5 refreshes in turn) | 16.1 ms |
 | 60 | **default** | 550 | 100% | 18.6 ms |
 
-So at 30 fps pacing changed nothing that can be seen here and costs 1.6 ms. At 60 fps it made uneven
-frames even. An earlier 30 fps run of the long-wait arm read 26.1 ms, so that figure moves between runs.
+So at 30 fps pacing changed nothing that can be seen here and costs 1.6 ms. At 40 and 60 fps it
+made uneven frames even. An earlier 30 fps run of the long-wait arm read 26.1 ms, so that figure moves between runs.
 
 `present_pacing_test` passes, and a copy of the scheduler broken on purpose fails it. Crowd level, 115 s in
 a window (peak 4,254 draws): 0 guest faults, 0 missing shaders, `truncated=0`.
@@ -2222,6 +2224,7 @@ later menu, and `settings_menu_test.cpp` checks the caps on 120 Hz.
 * Title screen, cap changed in Options > Visuals from 30 to 24 and back: the game ran at 24.0 and then 30.0
   fps, and the log shows `[refresh] guest refresh rate 60 -> 48 Hz` and `48 -> 60 Hz`. With
   `CW_NO_REFRESH_SYNC=1` it says the rate was left as it was. No difference in speed was looked for there.
+* Cap changed in the menu 30, 40, 60 and back: 40.0 and 60.0 fps, and the refresh rate followed each time.
 * A settings file with `fps_cap=90` ran at 60 and still said 90 afterwards.
 * Crowd level, 114 s at 30 fps (peak 4,246 draws): 0 guest faults, 0 missing shaders, `truncated=0`.
 
