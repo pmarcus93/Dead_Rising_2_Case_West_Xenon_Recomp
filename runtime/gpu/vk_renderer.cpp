@@ -7094,6 +7094,11 @@ struct ImgBlock
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkDeviceSize size = 0, used = 0;
 };
+// CreateImage is called by the texture-decode workers as well as cw-draw now (image
+// creation is part of the decode work moved off the frame thread). The block list and
+// the g_ci* counters are single-writer state, so the whole function serializes on this
+// — vkCreateImage is a few microseconds and never on a hot per-draw path.
+std::mutex g_createImageMx;
 std::vector<ImgBlock> g_imgBlocks;
 // 32 MB. The route places 392 MB of texture images, so this is ~13 allocations where there
 // were 2,424, and the worst case wasted is one partly-filled block. Bigger blocks would
@@ -7112,6 +7117,7 @@ bool CreateImage(Image& img, uint32_t w, uint32_t h, VkFormat format,
                  uint32_t levels = 1, bool poolMemory = false,
                  VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT)
 {
+    std::lock_guard<std::mutex> createLock(g_createImageMx);
     img.width = w;
     img.height = h;
     img.layers = layers;
@@ -7209,8 +7215,10 @@ bool CreateImage(Image& img, uint32_t w, uint32_t h, VkFormat format,
             }
             else
             {
-                Count("image: memory BLOCK allocation failed — this image took a "
-                      "dedicated allocation");
+                // A log line, not Count(): a worker can be here, and only cw-draw may
+                // write the counters.
+                fprintf(stderr, "[vk] image: memory BLOCK allocation failed — this image "
+                                "took a dedicated allocation\n");
             }
         }
     }
@@ -10409,6 +10417,7 @@ VkDeviceSize g_stagingCursor = 0;
 uint64_t g_texBatchFlushes = 0, g_texBatchJobs = 0, g_texBatchMaxJobs = 0,
          g_texBatchFullFlushes = 0;
 void FlushTextureUploads();
+void TexStage_WaitAll();
 
 // ===================================================================================
 // PART 79 ITEM 1 — THE FLUSH NO LONGER WAITS
@@ -10544,6 +10553,10 @@ VkDeviceSize StagingUsableBytes()
 // `RunImmediate` path verbatim.
 void FlushTextureUploads()
 {
+    // Any staging memcpy tasks for this batch must be in memory before the copy command
+    // buffer reads R->staging. Off cw-draw when possible (worker pool), waited here so the
+    // existing ordering argument is unchanged.
+    TexStage_WaitAll();
     if (g_texBatch.empty())
         return;
     ++g_texBatchFlushes;
@@ -11523,9 +11536,12 @@ struct TexUploadWork
     std::vector<VkBufferImageCopy> copies;
     uint32_t levelCount = 1;
     bool decodeFailed = false;
+    bool createImageOnWorker = false;
+    bool imageFailed = false;
+    Image image;
     uint64_t guard = 0;
     uint64_t decAllocNs = 0, decBaseNs = 0, decMipNs = 0, decMipChkNs = 0,
-             decGuardNs = 0, decCoreNs = 0;
+             decGuardNs = 0, decImageNs = 0, decCoreNs = 0;
     uint64_t decBaseUnits = 0;
     size_t mgEmptyWas = 0;
     uint64_t mgChecked = 0, mgDisagree = 0;
@@ -11547,16 +11563,24 @@ struct TexDecodeJob
     TexUploadWork w;
 };
 
+struct TexWorkTask
+{
+    TexUploadWork* w = nullptr;
+    VkDeviceSize stagingAt = 0;
+    bool copy = false;          // false = decode, true = staging memcpy
+};
 struct TexDecodeState
 {
     std::mutex queueMx;
-    std::deque<TexDecodeJob*> queue;
+    std::deque<TexWorkTask> queue;
     std::mutex doneMx;
     std::condition_variable doneCv;
     std::vector<std::unique_ptr<TexDecodeJob>> frameJobs;
     std::unordered_map<uint64_t, uint32_t> pendingSlots;
     std::atomic<size_t> jobsTotal{ 0 };
     std::atomic<size_t> jobsDone{ 0 };
+    std::atomic<size_t> copyTotal{ 0 };
+    std::atomic<size_t> copyDone{ 0 };
 };
 TexDecodeState& TD()
 {
@@ -12227,9 +12251,27 @@ void DecodeTextureCore(TexUploadWork& w)
         w.decGuardNs += CycNow() - gT0;
     }
     w.faceDstBytes = faceDstBytes;
+    if (w.createImageOnWorker)
+    {
+        const uint64_t imT0 = CycNow();
+        static const bool noSwizzle = EnvOn("CW_VK_NO_TEX_SWIZZLE");
+        const bool isCube = layers == 6;
+        if (!CreateImage(w.image, t.width, t.height, w.format,
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT,
+                         isCube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D,
+                         layers, 1,
+                         noSwizzle ? VkComponentMapping{} : XenosSwizzle(t.swizzle),
+                         levelCount, /*poolMemory=*/true))
+            w.imageFailed = true;
+        w.decImageNs += CycNow() - imT0;
+    }
     w.decCoreNs = w.decAllocNs + w.decBaseNs + w.decMipNs + w.decMipChkNs +
-                  w.decGuardNs;
+                  w.decGuardNs + w.decImageNs;
 }
+
+void TexStage_Enqueue(TexUploadWork* w, VkDeviceSize stagingAt);
+void TexStage_WaitAll();
 
 void FlushDecodeWork(TexUploadWork& w)
 {
@@ -12240,6 +12282,7 @@ void FlushDecodeWork(TexUploadWork& w)
     g_texDecMipNs += w.decMipNs;
     g_texDecMipChkNs += w.decMipChkNs;
     g_texDecGuardNs += w.decGuardNs;
+    g_texDecImageNs += w.decImageNs;
     g_texDecBaseUnits += w.decBaseUnits;
     g_mgChecked += w.mgChecked;
     g_mgDisagree += w.mgDisagree;
@@ -12640,34 +12683,37 @@ uint32_t FinishDecodedTexture(TexUploadWork& w, uint8_t* base, bool refresh,
     // is what set 2's `TextureCube[]` binding requires — a 2D-array view in that heap is
     // a validation error, not a wrong picture. Vulkan's layer order is +X,-X,+Y,-Y,+Z,-Z
     // and so is D3D's, so the guest's face order carries across untouched.
-    const uint64_t decImageT0 = CycNow();
-    // POOLED (part 77): the last argument. A guest texture's image is never destroyed
-    // while the process runs — see the ImgBlock comment — and one `vkAllocateMemory` per
-    // texture was 350.6 ms of this route's 496.1 ms decode.
-    if (!CreateImage(entry.image, t.width, t.height, format,
-                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                     VK_IMAGE_ASPECT_COLOR_BIT,
-                     isCube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, layers, 1,
-                     noSwizzle ? VkComponentMapping{} : XenosSwizzle(t.swizzle),
-                     levelCount, /*poolMemory=*/true))
+    if (w.preallocated)
     {
-        Count("texture: image creation failed");
-        if (w.preallocated)
-        {
-            // The draw already recorded this slot number before the decode ran. There is
-            // no taking it back; bind the 1x1 dummy of the right view type into it so the
-            // draw samples defined white rather than an unwritten descriptor.
-            BindDummyTextureSlot(isCube, w.shaderDim, useSlot);
-            return useSlot;
-        }
-        // Give the slot back the way it came. Only a slot taken from the counter can be
-        // returned by decrementing it; a recycled one goes to the free list (Case Zero #21).
-        ReleaseTextureSlot(isCube, useSlot, slotFromCounter);
-        return 0;
+        // The worker has already created the image; only its debug name is left.
+        entry.image = w.image;
+        NameImage(entry.image, "texture %08X %ux%u fmt=%u %s slot %u", t.address, t.width,
+                  t.height, t.format, isCube ? "CUBE" : "2D", entry.slot);
     }
-    NameImage(entry.image, "texture %08X %ux%u fmt=%u %s slot %u", t.address, t.width,
-              t.height, t.format, isCube ? "CUBE" : "2D", entry.slot);
-    g_texDecImageNs += CycNow() - decImageT0;
+    else
+    {
+        const uint64_t decImageT0 = CycNow();
+        // POOLED (part 77): the last argument. A guest texture's image is never destroyed
+        // while the process runs — see the ImgBlock comment — and one `vkAllocateMemory` per
+        // texture was 350.6 ms of this route's 496.1 ms decode.
+        if (!CreateImage(entry.image, t.width, t.height, format,
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT,
+                         isCube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, layers, 1,
+                         noSwizzle ? VkComponentMapping{} : XenosSwizzle(t.swizzle),
+                         levelCount, /*poolMemory=*/true))
+        {
+            Count("texture: image creation failed");
+            // Give the slot back the way it came. Only a slot taken from the counter can be
+            // returned by decrementing it; a recycled one goes to the free list
+            // (Case Zero #21).
+            ReleaseTextureSlot(isCube, useSlot, slotFromCounter);
+            return 0;
+        }
+        NameImage(entry.image, "texture %08X %ux%u fmt=%u %s slot %u", t.address, t.width,
+                  t.height, t.format, isCube ? "CUBE" : "2D", entry.slot);
+        g_texDecImageNs += CycNow() - decImageT0;
+    }
 
     ++R->guestTexturesThisPass;
     // OPEN ITEM 0w's real measurement. The staging memcpy and the RunImmediate below are
@@ -12682,7 +12728,10 @@ uint32_t FinishDecodedTexture(TexUploadWork& w, uint8_t* base, bool refresh,
     // The reserve may FLUSH, and that flush is staging-and-submit work, so it belongs
     // inside this clock and not inside the decode's.
     const uint64_t at = StagingReserve(pixels.size());
-    memcpy(R->staging.mapped + at, pixels.data(), pixels.size());
+    if (w.preallocated && !g_texNoBatch)
+        TexStage_Enqueue(&w, at);
+    else
+        memcpy(R->staging.mapped + at, pixels.data(), pixels.size());
     // One region per mip level, and the base level's region names all six faces of a cube:
     // the staging buffer holds them tightly packed and in order, which is exactly what a
     // multi-layer copy expects. The offsets are relative to `pixels`, so the arena's own
@@ -12756,21 +12805,42 @@ uint32_t FinishDecodedTexture(TexUploadWork& w, uint8_t* base, bool refresh,
     return slot;
 }
 
+static void TexWork_WakeWorkers()
+{
+    if (g_gp)
+    {
+        { std::lock_guard<std::mutex> lk(g_gp->mx); }
+        g_gp->wake.notify_all();
+    }
+}
+
 bool TexDecode_WorkerDrain(unsigned)
 {
-    TexDecodeJob* job = nullptr;
+    TexWorkTask task;
     TexDecodeState& s = TD();
     {
         std::lock_guard<std::mutex> lk(s.queueMx);
         if (s.queue.empty())
             return false;
-        job = s.queue.front();
+        task = s.queue.front();
         s.queue.pop_front();
     }
-    DecodeTextureCore(job->w);
+    if (task.copy)
+    {
+        // Staging data only: src is the job's immutable decoded pixels, dst is a
+        // disjoint slice of R->staging reserved on cw-draw. No renderer ledgers or
+        // Vulkan objects are touched.
+        memcpy(R->staging.mapped + task.stagingAt, task.w->pixels.data(),
+               task.w->pixels.size());
+    }
+    else
+        DecodeTextureCore(*task.w);
     {
         std::lock_guard<std::mutex> lk(s.doneMx);
-        s.jobsDone.fetch_add(1, std::memory_order_acq_rel);
+        if (task.copy)
+            s.copyDone.fetch_add(1, std::memory_order_acq_rel);
+        else
+            s.jobsDone.fetch_add(1, std::memory_order_acq_rel);
         s.doneCv.notify_all();
     }
     return true;
@@ -12782,16 +12852,23 @@ void TexDecode_Enqueue(TexDecodeJob* job)
     s.jobsTotal.fetch_add(1, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(s.queueMx);
-        s.queue.push_back(job);
+        s.queue.push_back(TexWorkTask{ &job->w, 0, false });
     }
-    if (g_gp)
-    {
-        { std::lock_guard<std::mutex> lk(g_gp->mx); }
-        g_gp->wake.notify_all();
-    }
+    TexWork_WakeWorkers();
 }
 
-void TexDecode_WaitAll()
+void TexStage_Enqueue(TexUploadWork* w, VkDeviceSize stagingAt)
+{
+    TexDecodeState& s = TD();
+    s.copyTotal.fetch_add(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(s.queueMx);
+        s.queue.push_back(TexWorkTask{ w, stagingAt, true });
+    }
+    TexWork_WakeWorkers();
+}
+
+static void TexWork_Wait(std::atomic<size_t>& total, std::atomic<size_t>& done)
 {
     TexDecodeState& s = TD();
     for (;;)
@@ -12799,10 +12876,26 @@ void TexDecode_WaitAll()
         if (TexDecode_WorkerDrain(0))
             continue;
         std::unique_lock<std::mutex> lk(s.doneMx);
-        if (s.jobsDone.load(std::memory_order_acquire) >= s.jobsTotal.load())
+        if (done.load(std::memory_order_acquire) >= total.load(std::memory_order_acquire))
+        {
+            done.store(0, std::memory_order_relaxed);
+            total.store(0, std::memory_order_relaxed);
             return;
+        }
         s.doneCv.wait_for(lk, std::chrono::milliseconds(1));
     }
+}
+
+void TexDecode_WaitAll()
+{
+    TexDecodeState& s = TD();
+    TexWork_Wait(s.jobsTotal, s.jobsDone);
+}
+
+void TexStage_WaitAll()
+{
+    TexDecodeState& s = TD();
+    TexWork_Wait(s.copyTotal, s.copyDone);
 }
 
 void FinalizePendingTextures()
@@ -12814,21 +12907,27 @@ void FinalizePendingTextures()
     for (auto& jp : s.frameJobs)
     {
         TexUploadWork& w = jp->w;
-        if (w.decodeFailed)
+        if (w.decodeFailed || w.imageFailed)
         {
             FlushDecodeWork(w);
             BindDummyTextureSlot(w.layers == 6, w.shaderDim, w.slot);
-            Count("texture: async decode failed — slot bound to dummy");
+            Count("texture: async decode/image failed — slot bound to dummy");
         }
         else
             FinishDecodedTexture(w, w.base, false, nullptr);
         s.pendingSlots.erase(w.key);
     }
+    // Wait for the staging memcpy tasks dispatched into the workers; the frame submit
+    // below must not submit a copy before its staging bytes exist. They overlap with the
+    // finalize loop above, so this usually returns after the last job only.
+    TexStage_WaitAll();
     s.frameJobs.clear();
     s.pendingSlots.clear();
     std::lock_guard<std::mutex> lk(s.doneMx);
     s.jobsDone.store(0);
     s.jobsTotal.store(0);
+    s.copyDone.store(0);
+    s.copyTotal.store(0);
 }
 
 uint32_t UploadTextureUncached(uint8_t* base, const uint32_t* regs, uint32_t constIdx,
@@ -13703,6 +13802,7 @@ uint32_t UploadTextureUncached(uint8_t* base, const uint32_t* regs, uint32_t con
         if (slot == UINT32_MAX)
             return 0;
         w.preallocated = true;
+        w.createImageOnWorker = true;
         w.slot = slot;
         w.slotFromCounter = slotFromCounter;
         TexDecodeState& s = TD();
