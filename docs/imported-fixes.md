@@ -2285,7 +2285,22 @@ Two pictures a side in play show the same scene with the same textures. Neither 
 Title with the validation layer, against the build before this section: the same three messages on both, the same
 number of times. Together with §34 to §36, crowd level in fullscreen for 115 s (peak 4,228 draws) is clean too.
 
-**Owed:** speed (uncapped), pictures of a crowd, `CW_VK_COPY_QUEUE=1`, Windows and Linux.
+**Speed: no difference found.** Six uncapped crowd runs without a window (`CW_NO_WINDOW=1`), MSAA off, 1600x900, in the
+order old, new, new, old, old, new with 60 s between them. "Old" is the build before this section. Frames of 2,500
+draws or more, in ms:
+
+| | old | new |
+|---|---|---|
+| Mean frame, each run | 8.67, 8.57, 8.62 | 8.49, 8.81, 8.59 |
+| Mean frame, all | 8.62 (116.0 fps) | 8.63 (115.9 fps) |
+| Packet walk, all | 2.69 | 2.73 |
+| GPU, all | 6.43 | 6.65 |
+
+macOS Low Power Mode was on for all six, and two of the old runs started with a load average above the bench's limit
+(9.03 and 3.71), so its own rule does not admit those. No run froze. The new code is kept for what it takes off the draw
+thread, not for a gain seen here.
+
+**Owed:** speed outside Low Power Mode, pictures of a crowd, `CW_VK_COPY_QUEUE=1`, Windows and Linux.
 
 ## §34: The Mac window uses the screen's real pixels (Case Zero #2), 2026-12-26
 
