@@ -848,32 +848,68 @@ void ReadPadsByPosition()
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
 }
 
+// Pads that are connected but not in use. They are open so that a press on one can be
+// noticed (SDL reports nothing from a closed pad), and nothing else about them is read.
+// Window thread only, like g_controller.
+std::vector<SDL_GameController*> g_waitingPads;
+
+SDL_JoystickID PadId(SDL_GameController* pad)
+{
+    return SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad));
+}
+
+void UseController(SDL_GameController* pad)
+{
+    g_controller = pad;
+    g_controllerId = PadId(pad);
+    const SDL_GameControllerType type = SDL_GameControllerGetType(pad);
+    const uint16_t vendor = SDL_GameControllerGetVendor(pad);
+    const CzPadLayout layout = LayoutOf(type, vendor);
+    g_detectedLayout.store(int(layout), std::memory_order_relaxed);
+    fprintf(stderr, "[host] controller in use: %s (instance %d, id %04X:%04X, SDL type %d, "
+                    "%s layout)\n",
+            SDL_GameControllerName(pad), int(g_controllerId), vendor,
+            SDL_GameControllerGetProduct(pad), int(type), Settings_PadLayoutName(layout));
+}
+
 void OpenController(int deviceIndex)
 {
-    if (g_controller || !SDL_IsGameController(deviceIndex))
+    if (!SDL_IsGameController(deviceIndex))
         return;
-    g_controller = SDL_GameControllerOpen(deviceIndex);
-    if (!g_controller)
+    // A pad found by both the enumeration and its own "added" event is one pad.
+    const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(deviceIndex);
+    if (g_controller && id == g_controllerId)
+        return;
+    for (SDL_GameController* w : g_waitingPads)
+        if (id == PadId(w))
+            return;
+    SDL_GameController* pad = SDL_GameControllerOpen(deviceIndex);
+    if (!pad)
     {
         fprintf(stderr, "[host] SDL_GameControllerOpen(%d) failed: %s\n", deviceIndex,
                 SDL_GetError());
         return;
     }
-    g_controllerId =
-        SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_controller));
-    const SDL_GameControllerType type = SDL_GameControllerGetType(g_controller);
-    const uint16_t vendor = SDL_GameControllerGetVendor(g_controller);
-    const CzPadLayout layout = LayoutOf(type, vendor);
-    g_detectedLayout.store(int(layout), std::memory_order_relaxed);
-    fprintf(stderr, "[host] controller attached: %s (instance %d, id %04X:%04X, SDL type %d, "
-                    "%s layout)\n",
-            SDL_GameControllerName(g_controller), int(g_controllerId), vendor,
-            SDL_GameControllerGetProduct(g_controller), int(type),
-            Settings_PadLayoutName(layout));
+    if (!g_controller)
+    {
+        UseController(pad);
+        return;
+    }
+    g_waitingPads.push_back(pad);
+    fprintf(stderr, "[host] controller also connected: %s (instance %d) - a press on it "
+                    "makes it the one in use\n",
+            SDL_GameControllerName(pad), int(PadId(pad)));
 }
 
 void CloseController(SDL_JoystickID which)
 {
+    for (auto it = g_waitingPads.begin(); it != g_waitingPads.end(); ++it)
+        if (PadId(*it) == which)
+        {
+            SDL_GameControllerClose(*it);
+            g_waitingPads.erase(it);
+            return;
+        }
     if (!g_controller || which != g_controllerId)
         return;
     fprintf(stderr, "[host] controller detached (instance %d)\n", int(which));
@@ -881,10 +917,31 @@ void CloseController(SDL_JoystickID which)
     g_controller = nullptr;
     g_controllerId = -1;
     g_detectedLayout.store(int(CzPadLayout::Auto), std::memory_order_relaxed);
-    // Another pad may have been waiting. Its own "added" event came and went while this one
-    // was open, so nothing else would ever look at it.
-    for (int i = 0; i < SDL_NumJoysticks() && !g_controller; i++)
-        OpenController(i);
+    // Another pad may have been waiting, and nothing else would ever look at it.
+    if (!g_waitingPads.empty())
+    {
+        SDL_GameController* next = g_waitingPads.front();
+        g_waitingPads.erase(g_waitingPads.begin());
+        UseController(next);
+    }
+}
+
+// A button went down on a pad: from here on that pad is the player's. Not while the pad in
+// use has one held, so that one device seen twice (Steam's virtual pad beside the real one)
+// cannot pass the game back and forth in the middle of a press.
+void SwitchController(SDL_JoystickID which)
+{
+    for (SDL_GameController*& w : g_waitingPads)
+        if (PadId(w) == which)
+        {
+            for (int b = 0; b < SDL_CONTROLLER_BUTTON_MAX; ++b)
+                if (SDL_GameControllerGetButton(g_controller, SDL_GameControllerButton(b)))
+                    return;
+            SDL_GameControllerRumble(g_controller, 0, 0, 0);
+            std::swap(w, g_controller);
+            UseController(g_controller);
+            return;
+        }
 }
 
 // DRIVE THE MOTORS (part 108). Window thread only — SDL_GameControllerRumble writes
@@ -2231,6 +2288,8 @@ bool Host_RunLauncher(const std::string& xexPath)
                 break;
             case SDL_CONTROLLERAXISMOTION:
             {
+                if (g_controller && e.caxis.which != g_controllerId && !testing)
+                    break;              // a waiting pad's stick
                 // The left stick as a D-pad, which also lets a Steam Input layout emitting
                 // only a stick work.
                 if (e.caxis.axis != SDL_CONTROLLER_AXIS_LEFTX &&
@@ -2246,6 +2305,15 @@ bool Host_RunLauncher(const std::string& xexPath)
             }
             case SDL_CONTROLLERBUTTONDOWN:
             case SDL_CONTROLLERBUTTONUP:
+                if (e.type == SDL_CONTROLLERBUTTONDOWN && g_controller && !testing &&
+                    e.cbutton.which != g_controllerId)
+                {
+                    SwitchController(e.cbutton.which);
+                    if (e.cbutton.which == g_controllerId)
+                        padHeld = stickHeld = 0;
+                }
+                if (g_controller && e.cbutton.which != g_controllerId && !testing)
+                    break;
                 for (const PadBinding& b : kPadMap)
                     if (b.sdl == e.cbutton.button)
                     {
@@ -3058,6 +3126,9 @@ void Host_WindowRun()
                     break;
                 case SDL_CONTROLLERDEVICEREMOVED:
                     CloseController(e.cdevice.which);
+                    break;
+                case SDL_CONTROLLERBUTTONDOWN:
+                    SwitchController(e.cbutton.which);
                     break;
                 case SDL_WINDOWEVENT:
                     if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
