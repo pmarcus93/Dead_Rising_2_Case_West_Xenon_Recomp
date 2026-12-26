@@ -32,7 +32,7 @@ The **whole single-player game**, start to finish, with the Xbox 360's own audio
 
 These are in the code here, but not in a download yet:
 
-- **The freeze on Apple Silicon Macs is fixed.**
+- **The freeze seen on Apple Silicon Macs has a fix**, still being tested over long sessions.
 - **One settings menu**, the same in the launcher and in the game, with three tabs, a line of help
   for each setting and a reset to its default. It works with a mouse, keyboard or controller.
   In the game it is under **Help & Options**, then **Visuals**.
@@ -60,8 +60,9 @@ screen is their work. The
 [original project](https://github.com/wivi514/Dead_Rising_2_Case_West_Xenon_Recomp) ended at
 v1.1.2 in October 2026. If it made your day, [sponsor wivi514](https://github.com/sponsors/wivi514).
 
-Case West Recomp Forward continues from there, bringing over the work done in Case Zero Recomp
-Forward, which continues wivi514's
+Case West Recomp Forward continues from there, bringing over the work done in
+[Case Zero Recomp Forward](https://github.com/pmarcus93/Dead_Rising_2_Case_Zero_Xenon_Recomp),
+which continues wivi514's
 [port of the prologue](https://github.com/wivi514/Dead_Rising_2_Case_Zero_Xenon_Recomp).
 [docs/imported-fixes.md](docs/imported-fixes.md) has the full list, with measurements.
 
