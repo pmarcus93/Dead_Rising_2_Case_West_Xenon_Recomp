@@ -2251,3 +2251,20 @@ screen (`39dfd09`, `b147f6e`) is not taken here.
 
 **Owed:** every check in the game: sharpness, the size of the window at launch, the RESOLUTION list, the mouse
 in the settings panel, frame times with the larger drawable, a 1x screen, moving between screens.
+
+## §37: The Mac offers WINDOW and FULLSCREEN (Case Zero #2), 2026-12-26
+
+| | |
+|---|---|
+| **From** | `34cc4fd` |
+| **Change** | On macOS DISPLAY MODE has two values. FULLSCREEN is SDL's desktop fullscreen, stored as Borderless (1). A saved 2 loads as 1. Windows and Linux keep three |
+| **Why** | macOS has no exclusive fullscreen. With `SDL_WINDOW_FULLSCREEN` the wanted size was the panel's 2294x1490 and the layer stayed 1147x612, so the swapchain was rebuilt on every frame until the first window event corrected it (110 times in one start) |
+| **Files** | `runtime/host/settings.cpp`, `settings.h`, `tools/settings_menu_test.cpp` |
+| **Control** | None, as in Case Zero |
+
+**What differs from Case Zero:** the menu already asked `Settings_DisplayModeCount` and
+`Settings_DisplayModeName`, so no menu code changes.
+
+**Checked:** `settings_menu_test` loads a saved 2 as 1 on macOS and reads the two names.
+
+**Owed:** a start with `display_mode=2` in the settings file.

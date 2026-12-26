@@ -244,6 +244,16 @@ static void Values()
               std::string(RowName(row)) + ": reset returns to " + before);
     }
 
+    // macOS offers two display modes, so the third one in an old file is the second there.
+    Load("display_mode=2\n");
+    Check(int(Settings_DisplayMode()) == (Settings_DisplayModeCount() == 3 ? 2 : 1),
+          "a saved Fullscreen loads as a mode this platform offers");
+#if defined(__APPLE__)
+    Check(Settings_DisplayModeCount() == 2 &&
+              std::string(Settings_DisplayModeName(CzDisplayMode::Borderless)) == "FULLSCREEN",
+          "macOS offers WINDOW and FULLSCREEN");
+#endif
+
     // Looking changes nothing: not a value, not a byte, not the file's date. The file here is
     // one an older build wrote, with keys that are gone and one from a newer build.
     const std::string own =

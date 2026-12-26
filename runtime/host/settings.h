@@ -113,9 +113,15 @@ extern const int kStandardResCount;
 void Settings_FitInternalRes(uint32_t& w, uint32_t& h, uint32_t screenW, uint32_t screenH);
 
 void Settings_SetDisplayMode(CzDisplayMode m);
-// How many of the modes the menu offers, and what it calls them. One place, so that a
-// platform where two of them are the same thing can offer fewer.
+// How many display modes the row offers. 3 everywhere except macOS, where it is 2:
+// WINDOW and FULLSCREEN, the latter stored as Borderless (SDL's desktop fullscreen, the
+// macOS fullscreen Space). macOS has no exclusive mode to give a third value meaning, and
+// with SDL_WINDOW_FULLSCREEN there SDL reported the panel's 2294x1490 pixels while the
+// layer stayed 1147x612 points, so the swapchain was rebuilt on every frame until the
+// window thread was back. A stored Fullscreen loads as Borderless there.
 int  Settings_DisplayModeCount();
+// The display mode's name for the panels, in the UI language: on macOS Borderless is
+// called FULLSCREEN, since it is the only fullscreen offered.
 const char* Settings_DisplayModeName(CzDisplayMode m);
 void Settings_SetRenderScale(uint32_t s);
 void Settings_SetVSync(bool on);
