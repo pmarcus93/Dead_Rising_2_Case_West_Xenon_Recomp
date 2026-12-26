@@ -1882,6 +1882,12 @@ Windows and Linux.
 * A PlayStation or Nintendo pad is named in the launcher as soon as it is connected, and its
   prompts carry into the title screen when PLAY was pressed on it.
 
+**The launcher answered late, fixed here.** A DualSense lying still sends about 72 stick movements a
+second, each one twice, and the launcher redrew its window for every event. When the screen took 60
+redraws a second, events waited up to 516 ms. Events that change nothing no longer cause a redraw:
+after the first second the longest wait was 6 ms (M4 Pro, one 12 s run each). Case Zero's launcher
+has the same loop.
+
 **Checks run**
 
 * `settings_menu_test`: 0 failed, 6,912 pictures with nothing cut, six languages, three layouts.

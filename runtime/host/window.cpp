@@ -2255,8 +2255,16 @@ bool Host_RunLauncher(const std::string& xexPath)
         // ---- input: every device becomes a menu button that is down or up ----
         SDL_Event e;
         const uint32_t held = keyHeld | padHeld | stickHeld;
-        if (SDL_WaitEventTimeout(&e, held ? 15 : 250))
+        // A stick at rest still reports its drift, over a hundred times a second on a DualSense.
+        // One redraw for each fell behind the screen, and button presses waited in the queue
+        // for up to half a second. So events that change nothing here are read through, for
+        // 15 ms at most, and only one that does ends the wait. One at a time, because a press
+        // and its release must not be read as nothing.
+        const uint32_t until = SDL_GetTicks() + 15;
+        for (bool more = SDL_WaitEventTimeout(&e, held ? 15 : 250) != 0; more;)
         {
+            const uint32_t stickWas = stickHeld;
+            bool idle = false;
             SettingsMenu::Action a;
             switch (e.type)
             {
@@ -2288,6 +2296,7 @@ bool Host_RunLauncher(const std::string& xexPath)
                 break;
             case SDL_CONTROLLERAXISMOTION:
             {
+                idle = true;
                 if (g_controller && e.caxis.which != g_controllerId && !testing)
                     break;              // a waiting pad's stick
                 // The left stick as a D-pad, which also lets a Steam Input layout emitting
@@ -2301,8 +2310,16 @@ bool Host_RunLauncher(const std::string& xexPath)
                 stickHeld = SettingsMenu::StickDirections(stickHeld, e.caxis.value, less, more);
                 if (stickHeld & (less | more))
                     pad = true;
+                idle = stickHeld == stickWas;
                 break;
             }
+            // The same input again, as the plain joystick under the controller.
+            case SDL_JOYAXISMOTION:
+            case SDL_JOYBUTTONDOWN:
+            case SDL_JOYBUTTONUP:
+            case SDL_JOYHATMOTION:
+                idle = true;
+                break;
             case SDL_CONTROLLERBUTTONDOWN:
             case SDL_CONTROLLERBUTTONUP:
                 if (e.type == SDL_CONTROLLERBUTTONDOWN && g_controller && !testing &&
@@ -2361,6 +2378,7 @@ bool Host_RunLauncher(const std::string& xexPath)
                 break;
             }
             }
+            more = idle && !SDL_TICKS_PASSED(SDL_GetTicks(), until) && SDL_PollEvent(&e) != 0;
         }
         machine.padPrompts = pad;     // this very press may be the first from the pad
         const uint32_t pressed =
