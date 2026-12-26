@@ -166,3 +166,6 @@ keyboard binding, not the pad's. Accepted: the operator's path is pure KB/M, and
 pad player disables native KB/M. There is no single icon correct for both a
 keyboard (key 1) and a pad (button A) because the atlas has one bitmap per glyph
 and the device-follow swap cannot tell a menu context from a camera context.
+
+Since §25 of `imported-fixes.md` pads are played with native KB/M on, so this is no longer
+niche: a pad player sees LB/RB, L1/R1 or L/R for zoom, whatever the layout. Still open.

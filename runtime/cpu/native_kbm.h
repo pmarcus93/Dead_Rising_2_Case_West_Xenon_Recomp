@@ -49,7 +49,7 @@ void NativeKbm_MouseWheel(int steps);
 void NativeKbm_MoveKeys(uint32_t wasdMask);
 
 // Device-follow (part 92): any REAL input names its device — pad input flips
-// the prompt art to the Xbox glyphs, keyboard/mouse input flips it to the key
+// the prompt art to the pad's buttons (Xbox, PlayStation or Nintendo), keyboard/mouse input flips it to the key
 // chips, by swapping the decoded glyph texels in guest memory (the renderer's
 // content guard re-uploads). Cheap when the device is unchanged.
 void NativeKbm_NoteDeviceInput(bool pad);

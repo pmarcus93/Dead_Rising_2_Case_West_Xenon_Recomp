@@ -1847,6 +1847,66 @@ early, missing or double reset, and no data race. Two copies broken on purpose b
 **Owed:** speed runs, a long play session (the helper resets sooner after the fence than before),
 Windows and Linux.
 
+## §25: PlayStation and Nintendo controllers, in the menus and in the prompts (2026-12-25)
+
+| | |
+|---|---|
+| **Source** | Case Zero Recomp Forward at `5afe659`: `16d4c4e`, `54755de`, `aabd962` (layout setting, buttons by position), `037c126` (menu names), `2d41966` (takeover), `b174ca4`, `d3c7d9d`, `369f802` (icons), `4b9734c` (texts), `8894976` (release scripts) |
+| **Method** | Three-way merge with the names changed. In `cpu/native_kbm.cpp` only the logic was taken |
+| **Guest addresses** | None. The art is found by its texels and the texts by id in this game's own banks |
+| **Status** | Tested in parts, without a controller. **Not yet built whole or played** |
+
+**What a player gets**
+
+* CONTROLLER LAYOUT in the shared menu: AUTO, XBOX, PLAYSTATION, NINTENDO, saved as
+  `controller_layout`. AUTO names the pad it found. An old settings file keeps every value.
+* Buttons are read by **position**. The bottom one confirms and the right one goes back on every
+  pad: Cross and Circle, or B and A on a Nintendo pad. The layout changes names and icons only.
+* 18 of the 26 swapped prompt icons have PlayStation and Nintendo art. The sticks, R3 and the
+  D-pad keep the game's.
+* "Press A to continue" (39600) says X or B. PRESS START (10611) says PRESS + for Nintendo and
+  stays START for PlayStation, because a new text has to fit in the old one's bytes.
+
+**Derived here, not copied**
+
+| what | how |
+|---|---|
+| the 18 icon slots | names, sizes and DXT5 records read from this game's `fecmn.tex`; they match Case Zero's, so the art is the same bytes |
+| the two text ids | a census of the six string banks. Case Zero's 10015 does not exist here, and the dodge roll text names no button |
+| the `+` in PRESS + | present in this game's `arialblk46` and `arialblk18` fonts |
+
+**Added here, not in Case Zero**
+
+* A Sony or Nintendo pad is known by its maker (054C, 057E) when SDL does not know the model.
+* All connected pads are open, and a button press on a waiting one makes it the pad in use.
+* A PlayStation or Nintendo pad is named in the launcher as soon as it is connected, and its
+  prompts carry into the title screen when PLAY was pressed on it.
+
+**Checks run**
+
+* `settings_menu_test`: 0 failed, 6,912 pictures with nothing cut, six languages, three layouts.
+  Six planted faults each made it fail.
+* Virtual pads against the code of `window.cpp`. SDL2 2.32.10, which releases ship: 20 of 20
+  models right, among them DualShock 4, DualSense, Switch Pro and the Joy-Con pair. sdl2-compat
+  2.32.76, which a Homebrew build uses: 18 of 20; the Hori and PowerA Switch pads read as XBOX.
+* Takeover on unplugging and switching by a press, both ways, on both SDL versions.
+* The swap code on the real art and the six real banks: every art is recognised, no text changes
+  length, and going back to keys restores every byte.
+* The packaging loops copy 36 icons and refuse when one is missing (macOS and Linux run, the
+  PowerShell one only read).
+
+**Owed**
+
+* The full build and `--smoke`: the Mac was in use. The two large changed files compile.
+* A real PlayStation and a real Nintendo pad: launcher, Visuals panel, title, pause, and changing
+  from one to the other. A virtual pad does not go through SDL's own drivers for them.
+* Windows and Linux builds.
+* The photo camera shows LB/RB for zoom, or the same buttons of the other layouts, while a pad
+  zooms with its right and bottom buttons. Older than this section, for every pad;
+  `native-kbm-import.md` has the reason.
+* The How to Play picture is a photo of an Xbox 360 pad, two tutorial pictures have a painted RB,
+  and the LS/RS labels stay.
+
 ## §26: The register hazard check, and no more interrupt bits in the translated code (2026-12-25)
 
 First step of story 3.1. Every other recompiler option is still off. (Section 25 belongs to another
