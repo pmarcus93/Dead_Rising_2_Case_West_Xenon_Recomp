@@ -6,6 +6,8 @@ Nothing is ported yet: this is the plan, with the checks that were run to write 
 - **Source:** Case Zero Recomp Forward, `a1feb9d..5afe659` (2026-10-19 to 2026-12-24, v1.2.0 and
   v1.3.0). `a1feb9d` is where that fork left the original project, and Case West had already
   imported the original's applicable changes up to then (`imported-fixes.md` §15-§16).
+- **Since then:** Case Zero's `master` moved on to `81aaec0` (#42 to #47, 2026-12-25). Those changes are
+  placed below and marked with their commit. Work that is not on its `master` is not planned here.
 - **Target:** this repository, to be released as **Case West Recomp Forward**.
 - `#N` below is a pull request in `pmarcus93/Dead_Rising_2_Case_Zero_Xenon_Recomp`.
 
@@ -17,7 +19,7 @@ Nothing is ported yet: this is the plan, with the checks that were run to write 
 | `runtime/gpu/vk_renderer.cpp` (about 7,900 diff lines) | 5 conflicts: 2 are the inert ray-tracing stubs, 3 the texture upload path | The biggest file is not the biggest risk |
 | Guest addresses the fork newly depends on | All found here as unique 1.000 shape matches (table below) | No new reverse engineering for pacing, pump or frame caps |
 | Case West recompiled with the current patched XenonRecomp | 0 `jump outside function`, **97 `ERROR:` lines, 96 functions, every one a config override** | Case West has the "stops one step short" bug that Case Zero fixed. memset and memcpy fragments are among them |
-| Register hazard census, all groups | H1 in 7 functions (8 before the memset repair), H2 in 2 functions, H3 in 1 function with 2 reads (Case Zero had 0 and 0) | H2 and H3 are false alarms, see [register-hazards.md](register-hazards.md). The detector needs correcting before its gate can pass, see story 3.1 |
+| Register hazard census, all groups | H1 in 7 functions (8 before the memset repair), H2 in 2 functions, H3 in 1 function with 2 reads (Case Zero had 0 and 0) | H2 and H3 are false alarms, see [register-hazards.md](register-hazards.md). The detector is corrected, see story 3.1 |
 | macOS idle freeze (`e9e0766`) | The same mirror read is in `runtime/gpu/vd.cpp`, twice | Case West on Apple Silicon has the bug |
 
 Evidence, kept locally and not in this repository (merge script and table, recompiler log,
@@ -95,6 +97,7 @@ In this order. Files merge cleanly unless noted.
 | **2.4 Draw the tiled scene once** | #25, #26, #27 | Import with `CW_PM4_TILE_ONCE=0`, run `pm4_tile_replay_diff.py` on whole Case West frames, and only then make it the default. Bink movies are the case that Case Zero never tested |
 | **2.5 Pump wake, late frames, thread placement** | #27, #28, #18 | Hook `0x825B6418`. This game never names its threads, so keep the binding by identity in `guest_thread.cpp` |
 | **2.6 Many-core round** | #33 | Shared cache lines, screen extents, critical section clock. Mostly a Windows gain |
+| **2.7 Content hashes on arm64** | `68a400a` (#47) | AES instructions for the texture and buffer checks. Case Zero measured less CPU time on an iPad and no higher frame rate. Control: `CW_VK_NO_GUARD_AES=1` |
 
 *Done when* the crowd is faster than the 0.4 baseline on the same machine and the picture matches.
 
@@ -106,11 +109,11 @@ Highest risk in the plan: a mistake here computes with a zero and says nothing.
   [register-hazards.md](register-hazards.md):
   - **H1:** 7 unreachable functions. Accept them, each with a tripwire.
   - **H2 and H3** are false alarms: `sub_825D4EC0` and `sub_825D5188` call a function that never touches
-    CTR, and `sub_829D5C98` overwrites the `mfmsr` result before it reads `r3`. Teach the detector both
-    rules. Do not put these on the accepted list: it means "never runs", and they do run.
+    CTR, and `sub_829D5C98` overwrites the `mfmsr` result before it reads `r3`. The detector now knows both
+    rules, and none of these is on the accepted list: it means "never runs", and they do run.
   - **Host code that must change:** `imports.cpp:2988` (fixed by `4720508`), `debug_tunables_cw.cpp:746`
     and `crash_report.cpp` (CTR at 201, 296 and 562). All of it fails to compile until changed.
-  - **Order:** `skip_msr` first, then `cr_as_local`, `xer_as_local`, `reserved_as_local` and
+  - **Order:** `skip_msr` is on (`imported-fixes.md` §26). Next `cr_as_local`, `xer_as_local`, `reserved_as_local` and
     `ctr_as_local`.
   - **Later, only together:** `non_argument_as_local` and `non_volatile_as_local`. These have real
     hazards. They need `config/local_sync.toml` (240 functions today), and 12 functions whose address is
@@ -175,9 +178,11 @@ The most hand work: `window.cpp`, `settings.cpp`, `settings.h` and `ui_strings.*
 
 ## Epic 8. Performance panel and diagnostics
 
-- **8.1 Performance panel** and its F6 row (#37, desktop parts).
+- **8.1 Performance panel** and its F6 row (#37, desktop parts), with its corner, layout and opacity
+  rows (`a41788f` and `1b11e76`, #46).
 - **8.2 Diagnostics:** `CW_THREAD_COUNTERS` (#38), Apple crash call stacks (`f279895`),
-  `CW_INPUT_TRACE`, `win_sample_thread.py`, `CW_SETTINGS_FILE`.
+  `CW_INPUT_TRACE`, `win_sample_thread.py`, `CW_SETTINGS_FILE`, `thread_counters_report.py`
+  (`05865be`, #47). Compare the analysis tools with #42, whose fixes came from this port.
 
 ## Epic 9. Identity and release
 
@@ -193,7 +198,8 @@ The most hand work: `window.cpp`, `settings.cpp`, `settings.h` and `ui_strings.*
 ## Epic 10. iPad build, last
 
 - **10.1** `tools/ios/`, the iOS scripts and the iOS parts of #37, with their own bundle ID and
-  entitlements. Experimental, no download, as in Case Zero. Starts only after v1.2.0 is out.
+  entitlements, a Nintendo pad's buttons by position (`70731ad`, #44) and the DualSense speaker fix
+  (`a218735`, #45). Experimental, no download, as in Case Zero. Starts only after v1.2.0 is out.
 
 ## Left out, and why
 
@@ -217,7 +223,7 @@ The most hand work: `window.cpp`, `settings.cpp`, `settings.h` and `ui_strings.*
 
 ## Order
 
-`0 → 1.1, 1.2 → 2.1, 2.2 → 1.3 → 4.1 → 2.3 with 1.4 → 4.2, 4.3 → 2.4, 2.5, 2.6 → 3 → 5 → 6 → 7 → 8 → 9 → 10`
+`0 → 1.1, 1.2 → 2.1, 2.2 → 1.3 → 4.1 → 2.3 with 1.4 → 4.2, 4.3 → 2.4, 2.5, 2.6, 2.7 → 3 → 5 → 6 → 7 → 8 → 9 → 10`
 
 Epic 3 comes after the renderer here, unlike in Case Zero, so that a wrong register shows up against
 a renderer that is already trusted. Parts of 5.1 arrive with 2.1, because #2 mixes them.
