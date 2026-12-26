@@ -1792,7 +1792,8 @@ Two hidden debug rows above StartGame are unchanged.
 | Generator 4 over a generator 3 install | asks to regenerate, then equals a fresh install |
 | An archive that is already patched, given as the shipped one | refused by both, nothing written |
 
-**Left alone:** the pause menu has its own Friends, LeaderBoards and Achievements rows. The unused
+**Left alone:** the pause menu's own Friends, LeaderBoards and Achievements rows, which §28 takes out.
+The unused
 `Demo` menu in `title.txt` keeps its JOIN row: only the `enable_e3_demo_experience` setting shows
 it, and no text file in the game's archives sets that.
 
@@ -2010,3 +2011,59 @@ default, 0 with the control.
 
 **Owed:** a play session that picks up, throws and swaps items at the default heap size; Windows and
 Linux.
+
+## §28: The pause menu without its online rows (2026-12-25)
+
+Not an import. It finishes §23, which cleared the main menu only.
+
+| | |
+|---|---|
+| **Change** | FRIENDS, LEADERBOARDS and ACHIEVEMENTS leave the pause menu. QUIT follows OPTIONS |
+| **Why** | As in §23. FRIENDS only invites players to a co-op game |
+| **Files** | `tools/patch_pause_menu.py` is the reference, `RewritePause` in `runtime/host/overlay_gen.cpp` the port. Generator version 5 |
+| **Control** | `CW_NO_PATCHED_ASSETS=1` shows the shipped menu. It also turns the key prompt files off |
+
+The menu is `igpause_master.txt` in `ingame.big`. The rows stand together, so QUIT moves from Y 0.87472
+to 0.65603 and BOOT from 0.94761 to 0.72893, both values of removed rows. BOOT removes the other
+player of a co-op game. It stays: the title hides it while there is none.
+
+**The game's code and the removed rows:**
+
+* `LeaderBoards` and `Achievements` are never looked up on this screen.
+* `Friends` is looked up by `sub_824C0128`, which keeps the row at `+0x44`. Of the pause menu's own
+  methods only `sub_824EC2F0` reads it. It hides the row and gives its Y to QUIT, with no null check,
+  when the byte at `82A744EE` is set.
+* That byte is the `enable_prolog_experience` setting, Case Zero's mode. The shipped pause menu
+  shows FRIENDS, so it is off here. **Never turn it on together with this file:** the game would
+  read through a null pointer.
+
+**Two layers carry `ingame.big`,** this one and the key prompts (`game_kbm`, the camera bar), and only
+one is served. Both now leave the rows out.
+
+**The size.** `layout.bin` pins the archive at 110,788 bytes.
+
+* The keyboard version was 111,056 bytes, 268 over its pin. That was an open finding, and it is closed:
+  both versions are now padded to exactly 110,788.
+* Without the rows the archive was still 111,788 bytes, because our LZX encoder packs large text worse
+  than the original one. It gained an opt-in mode that picks matches by their real cost
+  (`tight_parse`). The entry is 11,610 bytes with it and 13,358 without; the shipped one is 12,358.
+* The stream format is the same. Only this entry uses the mode, so every other generated file keeps
+  its bytes.
+
+**Checks on the files:**
+
+| check | result |
+|---|---|
+| C++ and Python, both `ingame.big` and `mainmenu.big` | identical |
+| Archives read back | 48 entries; only `igpause_master.txt` differs, and `cameraview.txt` in the keyboard one |
+| `igpause_master.txt` decoded again | only the rows, links and Y values above differ |
+| Generated files against version 4 | only `ingame.big` and the version stamp differ |
+| Version 5 over a version 4 install | equals a fresh install |
+
+**In the game.** M4 Pro, crowd level, 30 fps cap, MSAA off, no sound, 205 s, over a version 4 install:
+0 guest faults, 0 missing shaders, no freeze. The menu shows ten rows, from RESUME GAME to EXIT GAME. DOWN
+from EXIT GAME goes to RESUME GAME and UP goes back. HELP & OPTIONS opens and closes, and the game
+resumes. The game served the keyboard version. The pad-only version holds the same menu bytes and was
+not run by itself.
+
+**Owed:** Windows and Linux.

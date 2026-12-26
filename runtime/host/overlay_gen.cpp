@@ -316,20 +316,94 @@ struct BitSink
 // part-60 ladder in the Python's docstring: the guest decoder crashes with heap
 // corruption on every degenerate stream (stored entries, literal-only fixed
 // trees), and the cure is streams statistically like the shipped ones.
-// One chunk: an independent LZX stream of at most 32 KB, framed as the shipped
-// encoder frames it ({BE u32 frameLen; 0xFF; BE u16 rawLen; BE u16 cmpLen; bits; 5
-// zero bytes}), appended to `out`.
-static void AppendLzxChunk(Bytes& out, const Bytes& chunk)
+struct Op
+{
+    bool lit;
+    int a; // literal byte, or offset
+    int b; // match length
+};
+
+struct ROp
+{
+    bool lit;
+    int a; // literal byte, or formatted offset
+    int b; // match length
+};
+
+static int SlotOf(int fmt)
+{
+    const std::vector<int>& base = LzxBase();
+    int slot = 0;
+    for (int s = 0; s < 30; ++s)
+        if (base[s] <= fmt)
+            slot = s;
+    return slot;
+}
+
+// The R0-R2 offset history, resolved: each offset becomes the value the stream carries.
+static std::vector<ROp> ResolveOffsets(const std::vector<Op>& ops)
+{
+    std::vector<ROp> rops;
+    int R[3] = {1, 1, 1};
+    for (const Op& op : ops)
+    {
+        if (op.lit)
+        {
+            rops.push_back({true, op.a, 0});
+            continue;
+        }
+        const int off = op.a;
+        int fmt;
+        if (off == R[0])
+            fmt = 0;
+        else if (off == R[1])
+        {
+            fmt = 1;
+            R[1] = R[0];
+            R[0] = off;
+        }
+        else if (off == R[2])
+        {
+            fmt = 2;
+            R[2] = R[0];
+            R[0] = off;
+        }
+        else
+        {
+            fmt = off + 2;
+            R[2] = R[1];
+            R[1] = R[0];
+            R[0] = off;
+        }
+        rops.push_back({false, fmt, op.b});
+    }
+    return rops;
+}
+
+static void SymbolFreqs(const std::vector<ROp>& rops, std::vector<uint64_t>& mainFreq,
+                        std::vector<uint64_t>& lenFreq)
+{
+    mainFreq.assign(496, 0); // 256 literals + 30 slots * 8
+    lenFreq.assign(249, 0);
+    for (const ROp& op : rops)
+    {
+        if (op.lit)
+        {
+            mainFreq[op.a] += 1;
+            continue;
+        }
+        const int slot = SlotOf(op.a);
+        const int header = std::min(op.b - 2, 7);
+        mainFreq[256 + slot * 8 + header] += 1;
+        if (header == 7)
+            lenFreq[op.b - 2 - 7] += 1;
+    }
+}
+
+// The nearest longest match at every step.
+static std::vector<Op> GreedyParse(const Bytes& chunk)
 {
     const int n = int(chunk.size());
-
-    // ---- pass 1: greedy LZ77 with an R0/R1/R2-aware cost preference
-    struct Op
-    {
-        bool lit;
-        int a; // literal byte, or offset
-        int b; // match length
-    };
     std::vector<Op> ops;
     std::unordered_map<uint32_t, std::vector<int>> last; // 3-gram -> positions
     auto key3 = [&](int p) {
@@ -381,76 +455,166 @@ static void AppendLzxChunk(Bytes& out, const Bytes& chunk)
             i += 1;
         }
     }
+    return ops;
+}
 
-    // ---- pass 2: resolve the R0-R2 offset history now, so the emitted symbols
-    // are exactly the counted ones
-    struct ROp
-    {
-        bool lit;
-        int a; // literal byte, or formatted offset
-        int b; // match length
+// The matches chosen by price instead: a shortest path over the chunk, where a literal or a match
+// costs the bits it would really take. gen_pc_options.py tight_parse is the reference and says why:
+// layout.bin pins an archive's size, and the greedy parse is about 9% larger than the shipped
+// stream on a big layout text. Opt-in, so files made with the greedy parse keep their bytes.
+static std::vector<Op> TightParse(const Bytes& chunk)
+{
+    constexpr int kPasses = 4;
+    const int n = int(chunk.size());
+    std::vector<int> slotFor(0x8002);
+    for (int f = 0; f < int(slotFor.size()); ++f)
+        slotFor[f] = SlotOf(f);
+    auto key3 = [&](int p) {
+        return (uint32_t(chunk[p]) << 16) | (uint32_t(chunk[p + 1]) << 8) | chunk[p + 2];
     };
-    std::vector<ROp> rops;
+
+    // Per position: matches of growing length, each at the nearest distance that has it.
+    struct Cand
     {
-        int R[3] = {1, 1, 1};
-        for (const Op& op : ops)
+        int len, off;
+    };
+    std::vector<std::vector<Cand>> cands(n);
+    std::unordered_map<uint32_t, std::vector<int>> last;
+    for (int i = 0; i + 3 <= n; ++i)
+    {
+        std::vector<int>& seen = last[key3(i)];
+        const int limit = std::min(257, n - i);
+        const size_t lo = seen.size() > 256 ? seen.size() - 256 : 0;
+        int best = 2;
+        for (size_t c = seen.size(); c-- > lo;)
         {
-            if (op.lit)
-            {
-                rops.push_back({true, op.a, 0});
+            const int j = seen[c];
+            if (i - j > 0x8000 - 2)
+                break;
+            if (chunk[j + best] != chunk[i + best])
                 continue;
-            }
-            const int off = op.a;
-            int fmt;
-            if (off == R[0])
-                fmt = 0;
-            else if (off == R[1])
+            int length = 3;
+            while (length < limit && chunk[j + length] == chunk[i + length])
+                ++length;
+            if (length > best)
             {
-                fmt = 1;
-                R[1] = R[0];
-                R[0] = off;
+                best = length;
+                cands[i].push_back({length, i - j});
+                if (length == limit)
+                    break;
             }
-            else if (off == R[2])
-            {
-                fmt = 2;
-                R[2] = R[0];
-                R[0] = off;
-            }
-            else
-            {
-                fmt = off + 2;
-                R[2] = R[1];
-                R[1] = R[0];
-                R[0] = off;
-            }
-            rops.push_back({false, fmt, op.b});
         }
+        seen.push_back(i);
     }
+
+    struct Hist
+    {
+        int r[3];
+    };
+    struct Opt
+    {
+        int fmt, off, longest, shortest;
+        Hist after;
+    };
+    std::vector<int> mainPrice(496, 8), lenPrice(249, 8);
+    std::vector<Op> ops;
+    for (int pass = 0; pass < kPasses; ++pass)
+    {
+        std::vector<int64_t> cost(n + 1, int64_t(1) << 60);
+        std::vector<std::pair<int, int>> came(n + 1); // previous position, offset (0 = literal)
+        std::vector<Hist> hist(n + 1);                // R0-R2 on the cheapest way here
+        cost[0] = 0;
+        hist[0] = {{1, 1, 1}};
+        std::vector<Opt> opts;
+        for (int i = 0; i < n; ++i)
+        {
+            const int64_t here = cost[i];
+            const Hist h = hist[i];
+            const int64_t lit = here + mainPrice[chunk[i]];
+            if (lit < cost[i + 1])
+            {
+                cost[i + 1] = lit;
+                came[i + 1] = {i, 0};
+                hist[i + 1] = h;
+            }
+            opts.clear();
+            const int limit = std::min(257, n - i);
+            const Hist after[3] = {
+                h, {{h.r[1], h.r[0], h.r[2]}}, {{h.r[2], h.r[1], h.r[0]}}};
+            for (int fmt = 0; fmt < 3; ++fmt)
+            {
+                const int off = h.r[fmt];
+                if (off > i || (fmt && off == h.r[0]))
+                    continue;
+                int length = 0;
+                while (length < limit && chunk[i - off + length] == chunk[i + length])
+                    ++length;
+                if (length >= 3)
+                    opts.push_back({fmt, off, length, 3, after[fmt]});
+            }
+            int shorter = 2;
+            for (const Cand& c : cands[i])
+            {
+                if (c.off != h.r[0] && c.off != h.r[1] && c.off != h.r[2])
+                    opts.push_back({c.off + 2, c.off, c.len, shorter + 1,
+                                    {{c.off, h.r[0], h.r[1]}}});
+                shorter = c.len;
+            }
+            for (const Opt& o : opts)
+            {
+                const int slot = slotFor[o.fmt];
+                const int64_t from = here + kLzxExtra[slot];
+                const int sym = 256 + slot * 8;
+                // Every length up to 9, then only the three longest: the ones between gain
+                // almost nothing and would make this quadratic.
+                for (int length = o.shortest; length <= o.longest; ++length)
+                {
+                    if (length > 9 && length < o.longest - 2)
+                        continue;
+                    int64_t c = from + mainPrice[sym + std::min(length - 2, 7)];
+                    if (length >= 9)
+                        c += lenPrice[length - 9];
+                    if (c < cost[i + length])
+                    {
+                        cost[i + length] = c;
+                        came[i + length] = {i, o.off};
+                        hist[i + length] = o.after;
+                    }
+                }
+            }
+        }
+        ops.clear();
+        for (int i = n; i > 0;)
+        {
+            const auto [j, off] = came[i];
+            ops.push_back(off ? Op{false, off, i - j} : Op{true, chunk[j], 0});
+            i = j;
+        }
+        std::reverse(ops.begin(), ops.end());
+        std::vector<uint64_t> mainFreq, lenFreq;
+        SymbolFreqs(ResolveOffsets(ops), mainFreq, lenFreq);
+        mainPrice = HuffmanLengths(mainFreq, 16);
+        lenPrice = HuffmanLengths(lenFreq, 16);
+        for (int& b : mainPrice)
+            b = b ? b : 13;
+        for (int& b : lenPrice)
+            b = b ? b : 11;
+    }
+    return ops;
+}
+
+// One chunk: an independent LZX stream of at most 32 KB, framed as the shipped
+// encoder frames it ({BE u32 frameLen; 0xFF; BE u16 rawLen; BE u16 cmpLen; bits; 5
+// zero bytes}), appended to `out`.
+static void AppendLzxChunk(Bytes& out, const Bytes& chunk, bool tight)
+{
+    const int n = int(chunk.size());
+
+    const std::vector<ROp> rops = ResolveOffsets(tight ? TightParse(chunk) : GreedyParse(chunk));
 
     const std::vector<int>& base = LzxBase();
-    auto slotOf = [&](int fmt) {
-        int slot = 0;
-        for (int s = 0; s < 30; ++s)
-            if (base[s] <= fmt)
-                slot = s;
-        return slot;
-    };
-
-    std::vector<uint64_t> mainFreq(496, 0); // 256 literals + 30 slots * 8
-    std::vector<uint64_t> lenFreq(249, 0);
-    for (const ROp& op : rops)
-    {
-        if (op.lit)
-        {
-            mainFreq[op.a] += 1;
-            continue;
-        }
-        const int slot = slotOf(op.a);
-        const int header = std::min(op.b - 2, 7);
-        mainFreq[256 + slot * 8 + header] += 1;
-        if (header == 7)
-            lenFreq[op.b - 2 - 7] += 1;
-    }
+    std::vector<uint64_t> mainFreq, lenFreq;
+    SymbolFreqs(rops, mainFreq, lenFreq);
 
     std::vector<int> mainLen = HuffmanLengths(mainFreq, 16);
     std::vector<int> lengthLen = HuffmanLengths(lenFreq, 16);
@@ -560,7 +724,7 @@ static void AppendLzxChunk(Bytes& out, const Bytes& chunk)
             continue;
         }
         const int fmt = op.a;
-        const int slot = slotOf(fmt);
+        const int slot = SlotOf(fmt);
         const int header = std::min(op.b - 2, 7);
         const HuffCode& c = mainCodes.at(256 + slot * 8 + header);
         sink.Put(c.code, c.len);
@@ -597,7 +761,7 @@ static void AppendLzxChunk(Bytes& out, const Bytes& chunk)
 // archive the game reads LOOSE is different: there Case Zero's game decoded a 7-chunk
 // stream from this encoder cleanly. So a caller that knows its archive is read loose asks
 // for chunks, and everyone else keeps the refusal.
-Bytes LzxEncodeStream(const Bytes& data, bool multiChunk = false)
+Bytes LzxEncodeStream(const Bytes& data, bool multiChunk = false, bool tight = false)
 {
     if (data.size() > 0x8000 && !multiChunk)
         Refuse("lzx_encode_stream: " + std::to_string(data.size()) +
@@ -608,7 +772,8 @@ Bytes LzxEncodeStream(const Bytes& data, bool multiChunk = false)
     AppendBE32(out, 0x8000);
     for (size_t at = 0; at < data.size(); at += 0x8000)
         AppendLzxChunk(out, Bytes(data.begin() + at,
-                                  data.begin() + std::min(data.size(), at + size_t(0x8000))));
+                                  data.begin() + std::min(data.size(), at + size_t(0x8000))),
+                       tight);
     return out;
 }
 
@@ -893,7 +1058,7 @@ Paths MakePaths()
     return p;
 }
 
-// --- assets/game_patched: the main menu (tools/patch_title_menu.py) ---------
+// --- assets/game_patched: the menus (tools/patch_title_menu.py, patch_pause_menu.py)
 
 std::string Strip(const std::string& s)
 {
@@ -942,7 +1107,7 @@ BlockSpan FindRow(const std::vector<std::string>& lines, const std::string& name
         if (Strip(lines[i]) != header)
             continue;
         if (Strip(lines[i + 1]) != "{")
-            Refuse("title.txt: no brace after " + header);
+            Refuse("menu layout: no brace after " + header);
         int depth = 0;
         for (size_t j = i + 1; j < lines.size(); ++j)
         {
@@ -952,9 +1117,9 @@ BlockSpan FindRow(const std::vector<std::string>& lines, const std::string& name
             else if (s == "}" && --depth == 0)
                 return {i, i + 1, j};
         }
-        Refuse("title.txt: unclosed " + header);
+        Refuse("menu layout: unclosed " + header);
     }
-    Refuse("title.txt: no " + header + " row");
+    Refuse("menu layout: no " + header + " row");
 }
 
 // Line index of `key=` at depth 1 of the block (its own field, not a child's).
@@ -972,7 +1137,7 @@ size_t BlockField(const std::vector<std::string>& lines, const BlockSpan& sp,
         else if (depth == 1 && s.rfind(key + "=", 0) == 0)
             return i;
     }
-    Refuse("title.txt: no " + key + "= in the block at line " + std::to_string(sp.open));
+    Refuse("menu layout: no " + key + "= in the block at line " + std::to_string(sp.open));
 }
 
 // The shipped rows' Y values, top to bottom, from StartGame to ExitToArcade. Copied, not
@@ -980,31 +1145,25 @@ size_t BlockField(const std::vector<std::string>& lines, const BlockSpan& sp,
 const char* const kSlotY[] = {"0.48611", "0.54167", "0.59722", "0.65278",
                               "0.70833", "0.76389", "0.81944", "0.87499"};
 
-// title.txt without the JOIN CO-OP GAME, LEADERBOARDS and ACHIEVEMENTS rows.
-// tools/patch_title_menu.py is the reference and says why they go and why the title's
-// code does not miss them.
-std::string RewriteTitle(const std::string& text)
+struct RowChange
+{
+    const char *row, *key, *from, *to; // `from` is the shipped value, or nothing is written
+};
+
+// A menu layout with `changes` made and the `removed` rows taken out.
+std::string RewriteRows(const char* what, const std::string& text,
+                        const std::vector<RowChange>& changes,
+                        const std::vector<const char*>& removed)
 {
     std::vector<std::string> lines = SplitLines(text);
-    auto field = [&](const char* name, const char* key, const std::string& from,
-                     const std::string& to) {
-        std::string& line = lines[BlockField(lines, FindRow(lines, name), key)];
-        if (line != std::string(key) + "=" + from)
-            Refuse(std::string("title.txt: ") + name + ": " + line +
-                   " is not the shipped " + key + "=" + from);
-        line = std::string(key) + "=" + to;
-    };
-    field("StartGame", "onDown", "\"FOC:JoinGame\"", "\"FOC:Pictures\"");
-    field("Pictures", "onUp", "\"FOC:JoinGame\"", "\"FOC:StartGame\"");
-    field("Pictures", "onDown", "\"FOC:Leaderboard\"", "\"FOC:Options\"");
-    field("Options", "onUp", "\"FOC:Achievements\"", "\"FOC:Pictures\"");
-
-    const struct { const char* name; int from, to; } moves[] = {
-        {"Pictures", 2, 1}, {"Options", 5, 2}, {"TrialUnlock", 6, 3}, {"ExitToArcade", 7, 4}};
-    for (const auto& m : moves)
-        field(m.name, "Y", kSlotY[m.from], kSlotY[m.to]);
-
-    const char* const removed[] = {"JoinGame", "Leaderboard", "Achievements"};
+    for (const RowChange& c : changes)
+    {
+        std::string& line = lines[BlockField(lines, FindRow(lines, c.row), c.key)];
+        if (line != std::string(c.key) + "=" + c.from)
+            Refuse(std::string(what) + ": " + c.row + ": " + line + " is not the shipped " +
+                   c.key + "=" + c.from);
+        line = std::string(c.key) + "=" + c.to;
+    }
     for (const char* name : removed)
     {
         const BlockSpan row = FindRow(lines, name);
@@ -1013,55 +1172,108 @@ std::string RewriteTitle(const std::string& text)
     const std::string out = JoinLines(lines);
     for (const char* name : removed)
         if (out.find(std::string("\"FOC:") + name + "\"") != std::string::npos)
-            Refuse(std::string("title.txt: something still points at ") + name);
+            Refuse(std::string(what) + ": something still points at " + name);
     return out;
 }
 
-void GeneratePatchedLayer(const Paths& p)
+// title.txt without the JOIN CO-OP GAME, LEADERBOARDS and ACHIEVEMENTS rows.
+// tools/patch_title_menu.py is the reference and says why they go and why the title's
+// code does not miss them.
+std::string RewriteTitle(const std::string& text)
 {
-    // Always from the package's copy, never from this layer's own earlier output.
-    BigArchive a = ReadBig(p.game / "data" / "frontend" / "mainmenu.big");
-    const BigArchive shipped = a;
-    BigEntry* title = nullptr;
-    for (BigEntry& e : a.entries)
-        if (e.name == "title.txt")
-            title = &e;
-    if (!title)
-        Refuse("mainmenu.big: no title.txt entry");
-    const Bytes text = LzxDecodeEntry(title->stored, "title.txt");
-    if (text.size() != title->size2)
-        Refuse("title.txt: not the size its archive entry says");
-    const std::string rewritten = RewriteTitle(std::string(text.begin(), text.end()));
-    const Bytes data(rewritten.begin(), rewritten.end());
-    // Two chunks, like the shipped entry: the text is still over 32 KB.
-    title->stored = LzxEncodeStream(data, true);
-    VerifyEncodedStream(title->stored, data, "title.txt");
-    title->size2 = uint32_t(data.size());
-    const Bytes wanted = title->stored;
+    return RewriteRows("title.txt", text,
+                       {{"StartGame", "onDown", "\"FOC:JoinGame\"", "\"FOC:Pictures\""},
+                        {"Pictures", "onUp", "\"FOC:JoinGame\"", "\"FOC:StartGame\""},
+                        {"Pictures", "onDown", "\"FOC:Leaderboard\"", "\"FOC:Options\""},
+                        {"Options", "onUp", "\"FOC:Achievements\"", "\"FOC:Pictures\""},
+                        {"Pictures", "Y", kSlotY[2], kSlotY[1]},
+                        {"Options", "Y", kSlotY[5], kSlotY[2]},
+                        {"TrialUnlock", "Y", kSlotY[6], kSlotY[3]},
+                        {"ExitToArcade", "Y", kSlotY[7], kSlotY[4]}},
+                       {"JoinGame", "Leaderboard", "Achievements"});
+}
 
-    // THE SIZE PIN: layout.bin fixes this archive's size and the loader reads by that
-    // size, so the archive is padded to exactly it, as fecmn.tex is below.
+const char* const kPauseEntry = "igpause_master.txt";
+
+// The pause menu without its FRIENDS, LEADERBOARDS and ACHIEVEMENTS rows.
+// tools/patch_pause_menu.py is the reference and says why that is safe.
+std::string RewritePause(const std::string& text)
+{
+    return RewriteRows(kPauseEntry, text,
+                       {{"Options", "onDown", "\"FOC:Friends\"", "\"FOC:Quit\""},
+                        {"Quit", "onUp", "\"FOC:Achievements\"", "\"FOC:Options\""},
+                        {"Quit", "Y", "0.87472", "0.65603"},
+                        {"Boot", "Y", "0.94761", "0.72893"}},
+                       {"Friends", "LeaderBoards", "Achievements"});
+}
+
+// Rewrite one text entry of an archive in place.
+void PatchTextEntry(BigArchive& a, const char* name,
+                    std::string (*rewrite)(const std::string&), bool tight)
+{
+    BigEntry* entry = nullptr;
+    for (BigEntry& e : a.entries)
+        if (e.name == name)
+            entry = &e;
+    if (!entry)
+        Refuse(std::string("no ") + name + " entry in the archive");
+    const Bytes text = LzxDecodeEntry(entry->stored, name);
+    if (text.size() != entry->size2)
+        Refuse(std::string(name) + ": not the size its archive entry says");
+    const std::string rewritten = rewrite(std::string(text.begin(), text.end()));
+    const Bytes data(rewritten.begin(), rewritten.end());
+    // In chunks, like the shipped entries: both texts are over 32 KB.
+    entry->stored = LzxEncodeStream(data, true, tight);
+    VerifyEncodedStream(entry->stored, data, name);
+    entry->size2 = uint32_t(data.size());
+}
+
+// Build the archive and write it at exactly the shipped size. THE SIZE PIN: layout.bin fixes the
+// size and the loader reads by it, so the archive is padded, as fecmn.tex is below. Then read it
+// back the way the runtime will: only the entries named in `patched` may differ from the shipped.
+void WritePinnedBig(const fs::path& dst, BigArchive& a, const BigArchive& shipped,
+                    const std::set<std::string>& patched)
+{
+    const std::string file = dst.filename().string();
     Bytes out = BuildBig(a, 4);
     if (out.size() > shipped.raw.size())
-        Refuse("mainmenu.big GATE FAILED: " + std::to_string(out.size()) +
+        Refuse(file + " GATE FAILED: " + std::to_string(out.size()) +
                " bytes does not fit the shipped " + std::to_string(shipped.raw.size()) +
                " that layout.bin pins");
     out.resize(shipped.raw.size(), 0);
     PutLE32(out.data() + 8, uint32_t(out.size())); // total_size == file size
 
-    // Read it back the way the runtime will: only title.txt may differ.
-    const BigArchive check = ParseBig(out, "mainmenu.big (rebuilt)");
+    const BigArchive check = ParseBig(out, file + " (rebuilt)");
     if (check.entries.size() != shipped.entries.size())
-        Refuse("mainmenu.big repack changed the entry count");
+        Refuse(file + " repack changed the entry count");
     for (size_t i = 0; i < check.entries.size(); ++i)
     {
         const BigEntry& was = shipped.entries[i];
         const BigEntry& is = check.entries[i];
-        if (is.name != was.name || is.hash != was.hash ||
-            is.stored != (was.name == "title.txt" ? wanted : was.stored))
-            Refuse("mainmenu.big: repack failed on " + was.name);
+        const Bytes& want = patched.count(was.name) ? a.entries[i].stored : was.stored;
+        if (is.name != was.name || is.hash != was.hash || is.stored != want)
+            Refuse(file + ": repack failed on " + was.name);
     }
-    WriteFileBytes(p.patched / "data" / "frontend" / "mainmenu.big", out);
+    WriteFileBytes(dst, out);
+}
+
+void GeneratePatchedLayer(const Paths& p)
+{
+    // Always from the package's copy, never from this layer's own earlier output.
+    const fs::path from = p.game / "data" / "frontend", to = p.patched / "data" / "frontend";
+    {
+        BigArchive a = ReadBig(from / "mainmenu.big");
+        const BigArchive shipped = a;
+        PatchTextEntry(a, "title.txt", RewriteTitle, false);
+        WritePinnedBig(to / "mainmenu.big", a, shipped, {"title.txt"});
+    }
+    {
+        BigArchive a = ReadBig(from / "ingame.big");
+        const BigArchive shipped = a;
+        // tight: with the greedy parse this archive outgrows its pin.
+        PatchTextEntry(a, kPauseEntry, RewritePause, true);
+        WritePinnedBig(to / "ingame.big", a, shipped, {kPauseEntry});
+    }
 }
 
 // --- the camera-bar glyph retarget (gen_kbm_icons.py patch_camera_layout) ---
@@ -1075,6 +1287,7 @@ void GeneratePatchedLayer(const Paths& p)
 void PatchCameraLayout(const Paths& p)
 {
     BigArchive a = ReadBig(p.game / "data" / "frontend" / "ingame.big");
+    const BigArchive shipped = a;
 
     // GATE: identity repack of the untouched archive must be byte-exact.
     {
@@ -1136,23 +1349,11 @@ void PatchCameraLayout(const Paths& p)
     cam->stored = pay;
     cam->size2 = uint32_t(dec.size());
 
-    const Bytes out = BuildBig(a, 4);
-
-    // Verify nothing else moved: parse the rebuilt archive; every non-camera
-    // entry's stored bytes must be identical to the source archive's.
-    const BigArchive check = ParseBig(out, "ingame.big (rebuilt)");
-    if (check.entries.size() != a.entries.size())
-        Refuse("ingame.big repack changed the entry count");
-    size_t changed = 0;
-    for (size_t k = 0; k < check.entries.size(); ++k)
-        if (check.entries[k].name != "cameraview.txt" &&
-            check.entries[k].stored != a.entries[k].stored)
-            ++changed;
-    if (changed)
-        Refuse("ingame.big GATE FAILED: " + std::to_string(changed) +
-               " non-camera entries changed");
-
-    WriteFileBytes(p.kbm / "data" / "frontend" / "ingame.big", out);
+    // This file is served instead of game_patched's, so the pause menu loses its online rows
+    // here too. Before they went, this archive was 268 bytes over its pin.
+    PatchTextEntry(a, kPauseEntry, RewritePause, true);
+    WritePinnedBig(p.kbm / "data" / "frontend" / "ingame.big", a, shipped,
+                   {"cameraview.txt", kPauseEntry});
 }
 
 // --- assets/game_kbm (gen_kbm_icons.py main) --------------------------------
@@ -1396,7 +1597,7 @@ void GenerateKbmLayer(const Paths& p,
 // art change (re-export tools/release/kbm_chips with gen_kbm_icons.py
 // --export-chips in the same commit): a shipped update must not keep serving a
 // player's stale banks (the gotcha-13 shape, on disk).
-constexpr int kGeneratorVersion = 4; // 1: first Case West generator (26 glyphs,
+constexpr int kGeneratorVersion = 5; // 1: first Case West generator (26 glyphs,
                                      //    camera bar, pinned str_en.bcs)
                                      // 2: id-4049 MASH in every language bank
                                      // 3: x_button_ig/RTbutton_ig keep the bank's
@@ -1404,6 +1605,8 @@ constexpr int kGeneratorVersion = 4; // 1: first Case West generator (26 glyphs,
                                      //    indistinguishable to the device-follow
                                      //    scanner; Case Zero fe775c0)
                                      // 4: the main menu without its online rows
+                                     // 5: the pause menu without its online rows;
+                                     //    ingame.big at its pinned size
 
 fs::path StampPath(const Paths& p)
 {
@@ -1436,6 +1639,7 @@ bool OutputsCurrent(const Paths& p)
         p.kbm / "data" / "frontend" / "ingame.big",
         p.kbm / "glyph_swap.bin",
         p.patched / "data" / "frontend" / "mainmenu.big",
+        p.patched / "data" / "frontend" / "ingame.big",
     };
     for (const fs::path& w : wanted)
         if (!fs::exists(w, ec))

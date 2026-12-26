@@ -165,7 +165,8 @@ The most hand work: `window.cpp`, `settings.cpp`, `settings.h` and `ui_strings.*
   ExitToArcade, so join the focus chain StartGame, Pictures, Options and close the gaps. Unlike in
   Case Zero, `Pictures` sits between the removed rows and stays. Adapt `patch_title_menu.py` and
   `overlay_gen.cpp`, and raise the generator version. First check that the game's code does not look the
-  rows up by name, and whether the pause menu has an invite row.
+  rows up by name, and whether the pause menu has an invite row. It has `Friends`, `LeaderBoards` and
+  `Achievements`, and they go too (`patch_pause_menu.py`).
 
 ## Epic 7. Controllers
 

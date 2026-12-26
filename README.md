@@ -155,8 +155,8 @@ Known issues, none of which stop you playing:
 ## Online play
 
 **There are no plans to implement online functionality in this project**, so Join Co-op Game,
-Leaderboards and Achievements are not on this version's main menu. For online co-op, use the
-original v1.1.2 through the [XenonLive launcher](https://github.com/wivi514/XenonLive_Launcher).
+Friends, Leaderboards and Achievements are not in this version's main and pause menus. For online
+co-op, use the original v1.1.2 through the [XenonLive launcher](https://github.com/wivi514/XenonLive_Launcher).
 
 ## Debug menu (optional)
 
