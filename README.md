@@ -36,6 +36,10 @@ These are in the code here, but not in a download yet:
 - **One settings menu**, the same in the launcher and in the game, with three tabs, a line of help
   for each setting and a reset to its default. It works with a mouse, keyboard or controller.
   In the game it is under **Help & Options**, then **Visuals**.
+- **PlayStation and Nintendo buttons** in the menus and the game's prompts. The game recognizes the
+  controller you connect, or you can choose the layout in the settings menu. Buttons work by
+  position, so on a Nintendo controller B confirms and A goes back. The How to Play picture still
+  shows an Xbox 360 controller.
 - **A sharp launcher** on high-density screens. It no longer closes if you choose PLAY before
   installing the game.
 - **Two texture bugs are fixed** that could draw an object with another one's picture.
@@ -43,7 +47,7 @@ These are in the code here, but not in a download yet:
 
 ### Controls
 
-- **Controllers** that SDL recognizes work, with vibration. The game's prompts show Xbox buttons.
+- **Controllers** that SDL recognizes work, with vibration. v1.1.2 always shows Xbox buttons.
 - **Keyboard and mouse**, with the Dead Rising 2 PC scheme: WASD to move, mouse to look,
   left-click attack, right-click aim, Space jump, E to use or pick up, Tab for the map, 1/3 to
   cycle items, arrow keys for the d-pad. Prompts follow whichever you touched last.

@@ -1854,7 +1854,7 @@ Windows and Linux.
 | **Source** | Case Zero Recomp Forward at `5afe659`: `16d4c4e`, `54755de`, `aabd962` (layout setting, buttons by position), `037c126` (menu names), `2d41966` (takeover), `b174ca4`, `d3c7d9d`, `369f802` (icons), `4b9734c` (texts), `8894976` (release scripts) |
 | **Method** | Three-way merge with the names changed. In `cpu/native_kbm.cpp` only the logic was taken |
 | **Guest addresses** | None. The art is found by its texels and the texts by id in this game's own banks |
-| **Status** | Built, and tested in parts without a controller. **Not yet played** |
+| **Status** | On a Mac with a real DualSense and Switch Pro Controller: the launcher, and the title with the DualSense. **Not yet played in a level** |
 
 **What a player gets**
 
@@ -1882,6 +1882,10 @@ Windows and Linux.
 * A PlayStation or Nintendo pad is named in the launcher as soon as it is connected, and its
   prompts carry into the title screen when PLAY was pressed on it.
 
+**With real pads** (Mac, 2026-12-25): a DualSense (054C:0CE6) is read as PLAYSTATION and a Switch Pro
+Controller (057E:2009) as NINTENDO. With the first disconnected in the launcher, the second came into
+use. At the title the log shows the PlayStation art in 27 places and 4 texts, with 0 guest faults.
+
 **The launcher answered late, fixed here.** A DualSense lying still sends about 72 stick movements a
 second, each one twice, and the launcher redrew its window for every event. When the screen took 60
 redraws a second, events waited up to 516 ms. Events that change nothing no longer cause a redraw:
@@ -1904,8 +1908,8 @@ has the same loop.
 
 **Owed**
 
-* A real PlayStation and a real Nintendo pad: launcher, Visuals panel, title, pause, and changing
-  from one to the other. A virtual pad does not go through SDL's own drivers for them.
+* Prompts in a level, the pause menu, the Nintendo prompts in the game, and changing from one pad to
+  the other by a press.
 * Windows and Linux builds.
 * The photo camera shows LB/RB for zoom, or the same buttons of the other layouts, while a pad
   zooms with its right and bottom buttons. Older than this section, for every pad;
