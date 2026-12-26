@@ -2182,11 +2182,15 @@ frames even. An earlier 30 fps run of the long-wait arm read 26.1 ms, so that fi
 `present_pacing_test` passes, and a copy of the scheduler broken on purpose fails it. Crowd level, 115 s in
 a window (peak 4,254 draws): 0 guest faults, 0 missing shaders, `truncated=0`.
 
-**Found on the way, not from this change:** in Fullscreen (not Borderless) the swapchain was rebuilt about
-twice a second, because the wanted size is in pixels and the surface comes back in points. The high-density
+**VSync off and on from the menu during a run:** no faults, and the setting was saved. On macOS the present
+mode is FIFO either way, so this does not test a tearing mode.
+
+**Found on the way, not from this change:** in Fullscreen, and after switching to Borderless from the menu
+during a run, the swapchain was rebuilt again and again (110 times in 45 s of Fullscreen). It did not happen in
+the nine runs that started in Borderless. The likely cause is that the wanted size is in pixels and the surface comes back in points. The high-density
 window of Case Zero, not imported yet, is the likely fix.
 
-**Owed:** switching VSync off and on during play, play with a pad, Windows, Linux, other refresh rates.
+**Owed:** play with a pad, Windows, Linux, other refresh rates.
 
 ## §32: The menu offers only caps the screen can show (Case Zero #23, #10), 2026-12-26
 
