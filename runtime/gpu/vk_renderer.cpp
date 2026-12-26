@@ -5562,6 +5562,13 @@ struct Renderer
     // 2D heap fill mid-session and serve white (gotcha 192), so the two counters are kept
     // apart to keep that failure legible.
     uint32_t nextCubeSlot = 1;   // slot 0 is the 1x1 white cube dummy
+    // Slots the LRU reclaimer freed whose new texture then failed to build (Case Zero #21).
+    // The counters above only ever describe never-used slots, so a recycled slot that
+    // goes unused comes back HERE, never by decrementing a counter: once the heap is
+    // full the counter sits at g_maxDescriptors, and `--nextSlot` would re-issue
+    // g_maxDescriptors-1 while a live texture or snapshot still owns it.
+    std::vector<uint32_t> freeTextureSlots;
+    std::vector<uint32_t> freeCubeSlots;
 
     // CW_VK_DRAW_CENSUS — the frame whose every draw is being listed, and the file it
     // goes to. Zero means disarmed, which is every frame until F9 is pressed.
@@ -11828,15 +11835,40 @@ uint32_t UploadTextureUncached(uint8_t* base, const uint32_t* regs, uint32_t con
         return cached->slot;
     }
 
+    const bool isCube = layers == 6;
+
+    // Stage through the upload buffer. Sized once at init; a texture larger than it
+    // is counted and dropped rather than silently truncated. Checked BEFORE a slot is
+    // chosen (Case Zero #21): `pixels` is final here, and refusing now means this path can
+    // never hold a slot or an image it then has to give back.
+    if (pixels.size() > StagingUsableBytes())
+    {
+        Count(isCube ? "texture: CUBE larger than the staging buffer"
+                     : "texture: larger than the staging buffer");
+        return 0;
+    }
+
     // Set 2 has its own array of TextureCube views and therefore its own slot space; the
     // two counters are never interchangeable, because a slot number is only meaningful
     // against the heap it was allocated from.
-    const bool isCube = layers == 6;
     uint32_t& nextSlot = isCube ? R->nextCubeSlot : R->nextTextureSlot;
+    std::vector<uint32_t>& freeSlots = isCube ? R->freeCubeSlots : R->freeTextureSlots;
     uint32_t useSlot;
+    bool slotFromCounter = false;
     if (nextSlot < g_maxDescriptors)
     {
         useSlot = nextSlot++;
+        slotFromCounter = true;
+    }
+    else if (!freeSlots.empty())
+    {
+        // A slot an earlier reclaim freed and a failed build handed back. It was already
+        // outside every in-flight frame when it was reclaimed, and nothing has bound it
+        // since, so it is as safe to reuse as a fresh reclaim.
+        useSlot = freeSlots.back();
+        freeSlots.pop_back();
+        Count(isCube ? "texture: CUBE slot reused from the failed-build free list"
+                     : "texture: slot reused from the failed-build free list");
     }
     else
     {
@@ -11944,22 +11976,18 @@ uint32_t UploadTextureUncached(uint8_t* base, const uint32_t* regs, uint32_t con
                      levelCount, /*poolMemory=*/true))
     {
         Count("texture: image creation failed");
-        --nextSlot;
+        // Give the slot back the way it came. Only a slot taken from the counter can be
+        // returned by decrementing it; a recycled one goes to the free list (Case Zero #21).
+        if (slotFromCounter)
+            --nextSlot;
+        else
+            freeSlots.push_back(useSlot);
         return 0;
     }
     NameImage(entry.image, "texture %08X %ux%u fmt=%u %s slot %u", t.address, t.width,
               t.height, t.format, isCube ? "CUBE" : "2D", entry.slot);
     g_texDecImageNs += CycNow() - decImageT0;
 
-    // Stage through the upload buffer. Sized once at init; a texture larger than it
-    // is counted and dropped rather than silently truncated.
-    if (pixels.size() > StagingUsableBytes())
-    {
-        Count(isCube ? "texture: CUBE larger than the staging buffer"
-                     : "texture: larger than the staging buffer");
-        --nextSlot;
-        return 0;
-    }
     ++R->guestTexturesThisPass;
     // OPEN ITEM 0w's real measurement. The staging memcpy and the RunImmediate below are
     // the cost; the clock spans both because RunImmediate submits and waits on a fence and
