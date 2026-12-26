@@ -182,11 +182,16 @@ file_path = "../assets/game/default.xex"
 out_directory_path = "../ppc"
 switch_table_file_path = "CaseWest_switch_tables.toml"
 
-# Optimizations OFF until a run works (per XenonRecomp guidance; the same policy as all
-# three ports before this one — turning these on before the boot is correct makes every
-# divergence twice as hard to localise).
+# These were all OFF "until a run works" (XenonRecomp's guidance). They go on one group at
+# a time, and the gate for each is tools/find_local_register_hazards.py, run on a tree
+# from tools/gen_ppc_options_off.sh. What blocks each one is in docs/register-hazards.md.
+#
+#   skip_msr   ON. mfmsr and mtmsrd are no longer emitted. The game only uses them to turn
+#              interrupts off around a lwarx/stwcx. pair, the host never read the value,
+#              and the reservation does not depend on it.
+#   the rest   OFF. They make registers local to a function, or drop LR.
 skip_lr = false
-skip_msr = false
+skip_msr = true
 ctr_as_local = false
 xer_as_local = false
 reserved_as_local = false
