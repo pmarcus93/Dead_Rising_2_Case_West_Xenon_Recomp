@@ -1,7 +1,10 @@
 # Register hazards: what blocks leaner translated code here
 
-Written 2026-12-25 for story 3.1 and 3.2 of `backport-case-zero-forward.md`. Research only: no
-option was turned on, nothing was built or played.
+Written 2026-12-25 for story 3.1 and 3.2 of `backport-case-zero-forward.md`, as research only.
+
+**Since then (same day, `imported-fixes.md` §26):** the detector is in `tools/`, it knows the two
+rules below, the accepted list exists, and `skip_msr` is on. Every other option is still off, and
+the tripwires are not written yet.
 
 XenonRecomp can keep guest registers in C++ locals instead of the shared `PPCContext`. A local
 belongs to one function and starts at zero. Code that expects a register from another function then
@@ -10,12 +13,13 @@ reads a wrong value and says nothing. This document checks every place the censu
 ## Summary
 
 - **The two "new" hazard classes are false alarms.** H2 (CTR read after a call) and H3 (`mfmsr` used
-  as a value) contain no real hazard. The detector stops at a call without looking at what the call does.
+  as a value) contain no real hazard. Case Zero's detector stops at a call without looking at what the
+  call does. Ours looks now.
 - **H1 is 7 functions now, not 8.** The eighth was the tail of memset, which commit `1cbab76` put back
   into memset. The other 7 match Case Zero's 7 one for one, and nothing in the image reaches them.
-- **`ctr_as_local` and `skip_msr` do not need to stay off** for the reasons the plan gives. Neither
-  needs a sync entry. They need three host files changed, the 7 tripwires, and a detector that
-  understands the false alarms.
+- **`ctr_as_local` and `skip_msr` do not need to stay off** for the reasons the plan first gave. Neither
+  needs a sync entry. `skip_msr` needed only the corrected detector, and is on. `ctr_as_local` also
+  needs three host files changed and the 7 tripwires.
 - **`skip_lr` needs a list of four targets.** This is the option that can fail silently: a target
   missing from the list compiles and then misbehaves.
 - **`non_argument_as_local` and `non_volatile_as_local` are the ones with real hazards.** They need a
@@ -46,8 +50,9 @@ The plan counts "H3: 2" as two functions. It is **one function with two flagged 
 - Detector: Case Zero's `tools/find_local_register_hazards.py` at `5afe659`. Its self-test passes here:
   17 of 17 known cases, and 100 of 100 save ladders that must be flagged are flagged. Census:
   58,445 functions, H1 7, H2 2, H3 2 reads out of 268 `mfmsr` sites, `xer.so` never written.
-- Its H3 check has no known-answer case, so H3 was checked a second time by a separate walk over the
-  raw instructions, with one control that must hit and one that must not. Both controls passed.
+- Its H3 check had no known-answer case, so H3 was checked a second time by a separate walk over the
+  raw instructions, with one control that must hit and one that must not. Both controls passed. Our copy
+  now has 12 such cases of its own.
 - Guest code was read with `tools/gdis.py`. It prints VMX128 instructions as `.byte`.
 
 ## H2: the two CTR loops
@@ -133,6 +138,12 @@ copies what is already buffered, reads the rest from the file and records the ti
 before a call or a rewrite. The host never reads `ctx.msr`. With `skip_msr` on, the generated code has
 no use of `ctx.msr` left (850 with it off).
 
+**Could a call receive the saved value as an argument?** The detector now follows every direct call:
+no function reads the register before writing it. It cannot follow a kernel import (59 paths) or an
+indirect call (67 paths). The imports reached that way take fewer arguments than the register's
+number. The indirect calls were not read one by one. The value there is a leftover from
+the atomic loop: with the option off, the made-up interrupt state every thread starts with.
+
 ## H1: the seven unreachable entries
 
 Case Zero accepted its entries because no direct caller, no data word and no address-building
@@ -160,7 +171,9 @@ instruction pair names them. The same three searches were repeated here on this 
   has `r6`). It was compared by eye: same frame, same `0xff` test, same jump table size.
 - `sub_829979F0` is setjmp. Its partner longjmp, `sub_829976D0`, is not referenced either.
 
-**Case Zero's reasoning applies to all seven.** Accept them and give each one a tripwire. If one is ever
+**Case Zero's reasoning applies to all seven.** They are accepted in
+`config/local_register_accepted.txt`, and each still needs a tripwire before `cr_as_local` or
+`ctr_as_local` goes on: the detector fails until then. If one is ever
 entered through an address built some other way, the tripwire says so. The eighth plan entry no longer exists
 (`0x8282ECD0`), and must not be on the list.
 
@@ -215,18 +228,29 @@ trial sync list.
 | `xer_as_local` | Safe after the common work | No hits, and `xer.so` is never written |
 | `reserved_as_local` | Safe after the common work | No hits |
 | `ctr_as_local` | Safe after the common work, plus the three host files | H2 is a false alarm. No sync entry needed |
-| `skip_msr` | Safe now | H3 is a false alarm. No host reader |
+| `skip_msr` | **On** | H3 is a false alarm. No host reader. It uses neither the accepted list nor the tripwires |
 | `skip_lr` | Safe only with the four named targets | Leave off until the list, the gate and `caller_lr.h` are in |
 | `non_argument_as_local`, `non_volatile_as_local` | Leave off for now. Only together, and only with the generated sync list | Real hazards, see below |
 
-**Common work:** the accepted list and a tripwire for the 7 functions, and a corrected detector.
+**Common work:** a tripwire for each of the 7 functions. The accepted list and the corrected detector
+are done.
 
-**Correcting the detector.** As imported it fails on H2 and H3 here. Do not add these functions to the
-accepted list: that list means "never runs", and these do run. Teach the tool instead:
+**The corrected detector.** As imported it failed on H2 and H3 here. These functions are not on the
+accepted list: that list means "never runs", and these do run. The tool knows two rules instead:
 
-1. H2: a direct callee that makes no calls and does not write the register preserves it. Tried here:
-   0 hits, and 2 hits again when the callee is changed to write CTR.
-2. H3: a call ends the life of `r0` and `r3` to `r12`. Add known-answer cases for both.
+1. H2: a direct callee that makes no calls and does not write the register preserves it. 0 hits, and
+   2 again when the callee is changed to write CTR.
+2. H3: a call ends the life of `r0` and `r3` to `r12`, unless a direct callee reads the register before
+   writing it. 0 hits, and a hit again when the value is really used.
+
+| groups checked | before the rules | after |
+|---|---|---|
+| `msr` | 2 | 0 |
+| `cr`, `ctr`, `xer`, `reserved`, `msr` | 38 (H1 34, H2 2, H3 2) | 34, all H1 and all accepted |
+
+The self-test has 48 checks: 42 known answers and 6 on this image. It must read a tree from
+`tools/gen_ppc_options_off.sh`. A tree made with a checked option already on is refused, because what the
+check looks for is no longer in it.
 
 The sync list mechanism does not cover CTR anyway: it handles r, f and v registers only.
 
@@ -246,7 +270,7 @@ been checked here.
 
 ## What remains unknown
 
-- Nothing was run in the game. "Safe" means no hazard was found in the code, not that a build was played.
+- Nothing was run in the game, `skip_msr` included. "Safe" means no hazard was found in the code, not that a build was played.
 - The 9 address-taken functions, and the 3 that are also called directly, need reading one by one
   before the last two options go on.
 - "Unreachable" rests on searches for direct branches, whole address words, switch labels and address

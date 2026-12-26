@@ -1847,6 +1847,62 @@ early, missing or double reset, and no data race. Two copies broken on purpose b
 **Owed:** speed runs, a long play session (the helper resets sooner after the fence than before),
 Windows and Linux.
 
+## §26: The register hazard check, and no more interrupt bits in the translated code (2026-12-25)
+
+First step of story 3.1. Every other recompiler option is still off. (Section 25 belongs to another
+branch.)
+
+| | |
+|---|---|
+| **Source** | Case Zero Recomp Forward #3, as of `5afe659`: `0e4190f`, `97b8f0d`, `53cf245` and `7e046e1` for the check, the accepted list and the options-off script |
+| **Change** | `skip_msr = true`: `mfmsr` and `mtmsrd` are no longer translated |
+| **Why it is safe** | The game uses them only to turn interrupts off around a `lwarx`/`stwcx.` pair. The host never read the value, and the pair works through a compare and swap that does not use it |
+| **Control** | `tools/gen_ppc_options_off.sh`, then a build with `-DCW_PPC_DIR=` pointing at its output |
+| **Runtime code** | None changed |
+
+**What differs from Case Zero:**
+
+* **Two rules in the check.** A small direct callee that never writes a register preserves it, and a
+  call ends the life of the `mfmsr` value in `r0` and `r3` to `r12` unless the callee reads it. Case Zero
+  needed neither. The evidence is in [register-hazards.md](register-hazards.md).
+* **It refuses a tree made with a checked option on.** Such a tree has no `mfmsr` left to check, and the
+  original reported it clean.
+* **The options-off script refuses unsafe places:** another checkout, this one's own `ppc/` or `assets/`,
+  a tracked folder, or a folder with links in it.
+* **The accepted list is our own,** made from this image: 7 functions. Their tripwires are not written.
+  `skip_msr` does not use the list, so the check asks for them only when `cr`, `ctr`, `xer` or `reserved`
+  is checked. That check fails on purpose until they exist.
+
+**The generated code, compared with the `ppc/` in use:**
+
+| | |
+|---|---|
+| Files | 233 on both sides, 186 identical, 47 changed |
+| Lines removed | 850: 268 `ctx.rN = ctx.msr` and 582 `ctx.msr = ...`, each under its own `mfmsr` or `mtmsrd` comment |
+| Lines added | 1, `#define PPC_CONFIG_SKIP_MSR` in `ppc_config.h` |
+| Anything else | None. The old files with those 850 lines taken out equal the new files |
+
+**Checks:**
+
+| check | result |
+|---|---|
+| Recompiler output | 0 `ERROR`, 0 `jump outside function` |
+| Hazard check for `msr` | clean, 0 of 268 sites. Before the rules: 2 |
+| Its self-test | 48 of 48. Seven faults planted in the rules each fail it |
+| `find_dropped_branches.py` | none |
+| `find_unlowered_switches.py` | 0 defects, 2 harmless thunks |
+| `fix_switch_function_bounds.py` | nothing new |
+| Atomic add `sub_8285B4C8`, 8 threads, 2,400,000 calls | no add lost, every result returned once, with the option off and on. A copy with a plain store loses most of them |
+| 64-bit exchange `sub_825B5B38`, 200,000 random inputs | same results off and on |
+| macOS build, then `cw_runtime --smoke` | builds, exit 0. Machine code of the translated part: 36,570,007 bytes, was 36,587,019 |
+
+**Runs.** M4 Pro, 30 fps cap, MSAA off, no sound: title 79 s, crowd level 104 s, Case 2-1 134 s with one
+Bink movie. 0 guest faults, 0 `no translated shader`, `truncated=0`, no freeze, and the pictures look
+right.
+
+**Owed:** a save and load; a longer session; Windows and Linux builds. Speed is not measured, and no
+gain is claimed.
+
 ## §27: Held items show their own texture (Case Zero #12: `395458c`, `a214cc2`), 2026-12-25
 
 A held item can show another object's picture. Case Zero found two ways for that to happen, both in
