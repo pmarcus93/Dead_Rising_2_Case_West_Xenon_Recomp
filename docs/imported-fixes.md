@@ -1854,7 +1854,7 @@ Windows and Linux.
 | **Source** | Case Zero Recomp Forward at `5afe659`: `16d4c4e`, `54755de`, `aabd962` (layout setting, buttons by position), `037c126` (menu names), `2d41966` (takeover), `b174ca4`, `d3c7d9d`, `369f802` (icons), `4b9734c` (texts), `8894976` (release scripts) |
 | **Method** | Three-way merge with the names changed. In `cpu/native_kbm.cpp` only the logic was taken |
 | **Guest addresses** | None. The art is found by its texels and the texts by id in this game's own banks |
-| **Status** | Tested in parts, without a controller. **Not yet built whole or played** |
+| **Status** | Built, and tested in parts without a controller. **Not yet played** |
 
 **What a player gets**
 
@@ -1894,10 +1894,10 @@ Windows and Linux.
   length, and going back to keys restores every byte.
 * The packaging loops copy 36 icons and refuse when one is missing (macOS and Linux run, the
   PowerShell one only read).
+* macOS build, and `cw_runtime --smoke` exits 0.
 
 **Owed**
 
-* The full build and `--smoke`: the Mac was in use. The two large changed files compile.
 * A real PlayStation and a real Nintendo pad: launcher, Visuals panel, title, pause, and changing
   from one to the other. A virtual pad does not go through SDL's own drivers for them.
 * Windows and Linux builds.
