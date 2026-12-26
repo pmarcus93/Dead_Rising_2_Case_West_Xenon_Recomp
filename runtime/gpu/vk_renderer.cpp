@@ -5110,6 +5110,16 @@ struct Renderer
     PFN_vkSetDebugUtilsObjectNameEXT setObjectName = nullptr;
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t queueFamily = 0;
+    // Texture upload copy queue, off unless CW_VK_COPY_QUEUE=1. Only enabled on
+    // devices that expose a dedicated transfer family; on MoltenVK's single family it
+    // stays off and upload copies keep the existing same-queue ordering.
+    VkQueue copyQueue = VK_NULL_HANDLE;
+    uint32_t copyFamily = UINT32_MAX;
+    bool copyQueueOn = false;
+    VkCommandPool texCopyPool = VK_NULL_HANDLE;
+    VkSemaphore texCopyTimeline = VK_NULL_HANDLE;
+    uint64_t texCopyValue = 0;      // last timeline value a copy submit will signal
+    uint64_t texCopyWaited = 0;     // last value the graphics queue has waited on
     VkPhysicalDeviceMemoryProperties memProps{};
 
     VkCommandPool cmdPool = VK_NULL_HANDLE;
@@ -6557,7 +6567,7 @@ void PersistClear()
 // Forward declarations for the store mirror (part 106); both are defined further down.
 bool CreateBuffer(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage,
                   VkMemoryPropertyFlags props, bool deviceAddress,
-                  const char* vramName = nullptr);
+                  const char* vramName = nullptr, bool concurrentWithCopy = false);
 VkBufferUsageFlags PersistUsage();
 
 // Queue a host-store range for the mirror and stamp the entry (part 106).
@@ -6946,13 +6956,20 @@ uint32_t FindMemoryTypePreferDevice(uint32_t typeBits, VkMemoryPropertyFlags pro
 
 bool CreateBuffer(Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage,
                   VkMemoryPropertyFlags props, bool deviceAddress,
-                  const char* vramName)
+                  const char* vramName, bool concurrentWithCopy)
 {
     b.size = size;
     VkBufferCreateInfo ci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     ci.size = size;
     ci.usage = usage | (deviceAddress ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
     ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    uint32_t copyFamilies[2] = { R->queueFamily, R->copyFamily };
+    if (concurrentWithCopy && R->copyQueueOn && R->copyFamily != R->queueFamily)
+    {
+        ci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        ci.queueFamilyIndexCount = 2;
+        ci.pQueueFamilyIndices = copyFamilies;
+    }
     VK_CHECK(vkCreateBuffer(R->device, &ci, nullptr, &b.buffer), "vkCreateBuffer");
 
     VkMemoryRequirements req{};
@@ -7115,7 +7132,8 @@ bool CreateImage(Image& img, uint32_t w, uint32_t h, VkFormat format,
                  uint32_t depthExtent = 1,
                  VkComponentMapping components = VkComponentMapping{},
                  uint32_t levels = 1, bool poolMemory = false,
-                 VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT)
+                 VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
+                 bool concurrentWithCopy = false)
 {
     std::lock_guard<std::mutex> createLock(g_createImageMx);
     img.width = w;
@@ -7148,6 +7166,15 @@ bool CreateImage(Image& img, uint32_t w, uint32_t h, VkFormat format,
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
     ci.usage = usage;
     ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint32_t copyFamilies[2] = { R->queueFamily, R->copyFamily };
+    if (concurrentWithCopy && R->copyQueueOn && R->copyFamily != R->queueFamily)
+    {
+        // Guest textures are copied on the dedicated transfer queue and sampled on the
+        // graphics queue: concurrent sharing avoids per-submit queue-family ownership.
+        ci.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        ci.queueFamilyIndexCount = 2;
+        ci.pQueueFamilyIndices = copyFamilies;
+    }
     if (viewType == VK_IMAGE_VIEW_TYPE_CUBE)
         ci.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     // THE FOUR CALLS, TIMED SEPARATELY (part 77). `CreateImage` is 69% of the texture
@@ -9068,16 +9095,51 @@ bool CreateDevice()
                 EnvOn("CW_VK_NO_PRESENT_WAIT") ? "off (CW_VK_NO_PRESENT_WAIT)"
                                                : "unavailable on this device");
 
+    // Pick a dedicated transfer queue family for texture uploads when one exists and
+    // timeline semaphores are available. Deliberately a NON-graphics family: a separate
+    // queue on the same family would still serialize against the frame submit. On
+    // MoltenVK there is only the graphics family, so this stays off.
+    //
+    // OPT-IN HERE (CW_VK_COPY_QUEUE=1); Case Zero has it on. A texture refreshed in place
+    // is copied into an image that an earlier frame may still be sampling. On one queue the
+    // copy's barrier orders the two; on a second queue nothing does. It has not been run on
+    // a device with a transfer family in either port.
+    R->copyFamily = UINT32_MAX;
+    if (EnvOn("CW_VK_COPY_QUEUE") && v12.timelineSemaphore)
+    {
+        for (uint32_t i = 0; i < qcount; ++i)
+        {
+            if (i == R->queueFamily || families[i].queueCount == 0)
+                continue;
+            if ((families[i].queueFlags & VK_QUEUE_TRANSFER_BIT) &&
+                !(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+            {
+                R->copyFamily = i;
+                break;
+            }
+        }
+    }
+
     const float prio = 1.0f;
-    VkDeviceQueueCreateInfo qi{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
-    qi.queueFamilyIndex = R->queueFamily;
-    qi.queueCount = 1;
-    qi.pQueuePriorities = &prio;
+    VkDeviceQueueCreateInfo qis[2]{};
+    qis[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qis[0].queueFamilyIndex = R->queueFamily;
+    qis[0].queueCount = 1;
+    qis[0].pQueuePriorities = &prio;
+    uint32_t queueCreateCount = 1;
+    if (R->copyFamily != UINT32_MAX)
+    {
+        qis[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qis[1].queueFamilyIndex = R->copyFamily;
+        qis[1].queueCount = 1;
+        qis[1].pQueuePriorities = &prio;
+        queueCreateCount = 2;
+    }
 
     VkDeviceCreateInfo dci{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.pNext = &f2;
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qi;
+    dci.queueCreateInfoCount = queueCreateCount;
+    dci.pQueueCreateInfos = qis;
     std::vector<const char*> devExts;
     if (R->wantSwapchain)
         devExts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
@@ -9230,6 +9292,46 @@ bool CreateDevice()
     dci.ppEnabledExtensionNames = devExts.empty() ? nullptr : devExts.data();
     VK_CHECK(vkCreateDevice(R->physical, &dci, nullptr, &R->device), "vkCreateDevice");
     vkGetDeviceQueue(R->device, R->queueFamily, 0, &R->queue);
+    if (R->copyFamily != UINT32_MAX)
+    {
+        vkGetDeviceQueue(R->device, R->copyFamily, 0, &R->copyQueue);
+        VkSemaphoreTypeCreateInfo st{ VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
+        st.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        st.initialValue = 0;
+        VkSemaphoreCreateInfo sc{ VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
+        sc.pNext = &st;
+        VkCommandPoolCreateInfo cpci{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+        cpci.queueFamilyIndex = R->copyFamily;
+        cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        if (vkCreateSemaphore(R->device, &sc, nullptr, &R->texCopyTimeline) == VK_SUCCESS &&
+            vkCreateCommandPool(R->device, &cpci, nullptr, &R->texCopyPool) == VK_SUCCESS)
+            R->copyQueueOn = true;
+        else
+        {
+            if (R->texCopyTimeline)
+            {
+                vkDestroySemaphore(R->device, R->texCopyTimeline, nullptr);
+                R->texCopyTimeline = VK_NULL_HANDLE;
+            }
+            if (R->texCopyPool)
+            {
+                vkDestroyCommandPool(R->device, R->texCopyPool, nullptr);
+                R->texCopyPool = VK_NULL_HANDLE;
+            }
+            R->copyFamily = UINT32_MAX;
+        }
+    }
+    if (R->copyQueueOn)
+        fprintf(stderr,
+                "[texcopy] dedicated transfer queue ON (family %u) — texture copies "
+                "overlap the graphics queue\n",
+                R->copyFamily);
+    else
+        fprintf(stderr,
+                "[texcopy] dedicated transfer queue OFF (%s) — upload copies stay on "
+                "the frame queue\n",
+                EnvOn("CW_VK_COPY_QUEUE") ? "no non-graphics transfer family"
+                                          : "the default; CW_VK_COPY_QUEUE=1 turns it on");
     // PART 81 §1.1 — resolve the device command table before anything can record. Fatal
     // on any null; prints which arm it is.
     ResolveDeviceCommands(R->device, R->instance);
@@ -10614,11 +10716,29 @@ void FlushTextureUploads()
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cur.cb;
     vkResetFences(R->device, 1, &cur.fence);
-    // Submitted on R->queue, which is the queue the frame's own command buffer goes on and
-    // the queue every other upload goes on. Submission order on one queue is what the
-    // ordering argument in the TexUploadJob comment rests on, and nothing here changes it:
-    // this submit still happens strictly before the frame's.
-    vkQueueSubmit(R->queue, 1, &si, cur.fence);
+    if (R->copyQueueOn)
+    {
+        // Dedicated transfer queue: the copy executes off the graphics queue; the frame
+        // submit waits on the timeline value through SubmitFrame below. Signal the
+        // timeline on this submit and keep the slot fence for ring reuse.
+        const uint64_t signalValue = ++R->texCopyValue;
+        VkTimelineSemaphoreSubmitInfo tsi{
+            VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+        tsi.signalSemaphoreValueCount = 1;
+        tsi.pSignalSemaphoreValues = &signalValue;
+        si.pNext = &tsi;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &R->texCopyTimeline;
+        vkQueueSubmit(R->copyQueue, 1, &si, cur.fence);
+    }
+    else
+    {
+        // Submitted on R->queue, which is the queue the frame's own command buffer goes
+        // on and the queue every other upload goes on. Submission order on one queue is
+        // what the ordering argument in the TexUploadJob comment rests on, and nothing
+        // here changes it: this submit still happens strictly before the frame's.
+        vkQueueSubmit(R->queue, 1, &si, cur.fence);
+    }
     cur.inFlight = true;
     g_texBatch.clear();
 
@@ -12262,7 +12382,8 @@ void DecodeTextureCore(TexUploadWork& w)
                          isCube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D,
                          layers, 1,
                          noSwizzle ? VkComponentMapping{} : XenosSwizzle(t.swizzle),
-                         levelCount, /*poolMemory=*/true))
+                         levelCount, /*poolMemory=*/true, VK_SAMPLE_COUNT_1_BIT,
+                         /*concurrentWithCopy=*/true))
             w.imageFailed = true;
         w.decImageNs += CycNow() - imT0;
     }
@@ -12701,7 +12822,8 @@ uint32_t FinishDecodedTexture(TexUploadWork& w, uint8_t* base, bool refresh,
                          VK_IMAGE_ASPECT_COLOR_BIT,
                          isCube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, layers, 1,
                          noSwizzle ? VkComponentMapping{} : XenosSwizzle(t.swizzle),
-                         levelCount, /*poolMemory=*/true))
+                         levelCount, /*poolMemory=*/true, VK_SAMPLE_COUNT_1_BIT,
+                         /*concurrentWithCopy=*/true))
         {
             Count("texture: image creation failed");
             // Give the slot back the way it came. Only a slot taken from the counter can be
@@ -16506,15 +16628,51 @@ void SubmitFrame()
     // blit at the very end, so everything before it — the whole frame — may run before
     // the presentation engine has handed the image over. Waiting at TOP_OF_PIPE would
     // serialise the entire frame behind an acquire for no reason.
-    VkSemaphore waitSem = VK_NULL_HANDLE, signalSem = VK_NULL_HANDLE;
-    constexpr VkPipelineStageFlags kWaitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSemaphore waitSems[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+    VkPipelineStageFlags waitStages[2] = { VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT };
+    uint32_t waitCount = 0;
+    VkSemaphore signalSem = VK_NULL_HANDLE;
     if (R->wantSwapchain && R->swap.acquired != UINT32_MAX)
     {
-        waitSem = R->swap.acquireSem[R->swap.acquireIndex];
+        waitSems[waitCount] = R->swap.acquireSem[R->swap.acquireIndex];
+        waitStages[waitCount] = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        ++waitCount;
         signalSem = R->swap.renderSem[R->swap.acquired];
-        si.waitSemaphoreCount = 1;
-        si.pWaitSemaphores = &waitSem;
-        si.pWaitDstStageMask = &kWaitStage;
+    }
+    // If a dedicated texture transfer queue submitted copies since the last frame, wait
+    // for its latest timeline value before any graphics work reads those images.
+    VkTimelineSemaphoreSubmitInfo copyWait{ VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO };
+    uint64_t copyWaitValue = 0;
+    if (R->copyQueueOn && R->texCopyValue > R->texCopyWaited)
+    {
+        copyWaitValue = R->texCopyValue;
+        waitSems[waitCount] = R->texCopyTimeline;
+        waitStages[waitCount] = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        ++waitCount;
+    }
+    uint64_t waitValues[2] = { 0, 0 };
+    uint64_t signalValue = 0;
+    if (copyWaitValue)
+    {
+        waitValues[waitCount - 1] = copyWaitValue;
+        copyWait.waitSemaphoreValueCount = waitCount;
+        copyWait.pWaitSemaphoreValues = waitValues;
+        if (signalSem)
+        {
+            copyWait.signalSemaphoreValueCount = 1;
+            copyWait.pSignalSemaphoreValues = &signalValue;
+        }
+        si.pNext = &copyWait;
+    }
+    if (waitCount)
+    {
+        si.waitSemaphoreCount = waitCount;
+        si.pWaitSemaphores = waitSems;
+        si.pWaitDstStageMask = waitStages;
+    }
+    if (signalSem)
+    {
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &signalSem;
     }
@@ -16522,6 +16680,8 @@ void SubmitFrame()
     ProfScope _c(&g_prof.submitCall);
     vkResetFences(R->device, 1, &fs.fence);
     vkQueueSubmit(R->queue, 1, &si, fs.fence);
+    if (copyWaitValue)
+        R->texCopyWaited = copyWaitValue;
     fs.inFlight = true;
     CbReset_Post(R->frameSlot);
 }
@@ -26878,7 +27038,7 @@ bool InitCommon()
                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                      false) ||
+                      false, nullptr, /*concurrentWithCopy=*/true) ||
         !CreateBuffer(R->readback,
                       // Big enough for the presented frame AND for the largest snapshot
                       // CW_VK_SNAP_DUMP might read back — this title's shadow cascade
@@ -26905,7 +27065,7 @@ bool InitCommon()
     {
         VkCommandBufferAllocateInfo tcbi{
             VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
-        tcbi.commandPool = R->cmdPool;
+        tcbi.commandPool = R->copyQueueOn ? R->texCopyPool : R->cmdPool;
         tcbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
         tcbi.commandBufferCount = 1;
         VkFenceCreateInfo tfi{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
