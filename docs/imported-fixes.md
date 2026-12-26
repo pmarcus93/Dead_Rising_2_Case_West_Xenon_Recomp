@@ -2188,9 +2188,9 @@ a window (peak 4,254 draws): 0 guest faults, 0 missing shaders, `truncated=0`.
 mode is FIFO either way, so this does not test a tearing mode.
 
 **Found on the way, not from this change:** in Fullscreen, and after switching to Borderless from the menu
-during a run, the swapchain was rebuilt again and again (110 times in 45 s of Fullscreen). It did not happen in
-the nine runs that started in Borderless. The likely cause is that the wanted size is in pixels and the surface comes back in points. The high-density
-window of Case Zero, not imported yet, is the likely fix.
+during a run, the swapchain was rebuilt many times (110 and 16). It did not happen in the nine runs that
+started in Borderless. **Corrected:** this entry first said that it went on for the whole run and that points
+against pixels was the likely cause. The logs show a burst that ended by itself, and §38 has the cause.
 
 **Owed:** play with a pad, Windows, Linux, other refresh rates.
 
@@ -2268,3 +2268,30 @@ in the settings panel, frame times with the larger drawable, a 1x screen, moving
 **Checked:** `settings_menu_test` loads a saved 2 as 1 on macOS and reads the two names.
 
 **Owed:** a start with `display_mode=2` in the settings file.
+
+## §38: The swapchain waits for a moving window (Case Zero #2), 2026-12-26
+
+| | |
+|---|---|
+| **From** | `3f9eb09` |
+| **Change** | On macOS a rebuild for a new size waits until the wanted size has held for 150 ms, and retries go at most every 100 ms. The old swapchain keeps presenting. The first one is never held |
+| **Why** | See below |
+| **Files** | `runtime/gpu/vk_renderer.cpp` |
+| **Control** | None, as in Case Zero. The counter `swap: rebuild held until the window settles (macOS)` shows that it engages |
+
+**The cause.** Two threads disagree about the size. The wanted size is published by the window thread when it
+handles a window event. The real size is read from the surface by the draw thread. `SDL_SetWindowFullscreen`
+does not return until macOS has finished its animation, so the window thread publishes nothing while the
+layer already has its new size. Each frame then saw "wanted 1058x596, swapchain 1147x719", rebuilt, got
+1147x719 again and asked for another try. The log shows it: 16 rebuilds, then `display mode -> borderless
+fullscreen` and `window drawable 1147x719`, and none after that.
+
+So the rebuilds were a burst during the switch and not a loop that went on, and points against pixels was
+the cause only in the old Fullscreen mode (§37).
+
+**Limit:** while the window thread is held up, retries still happen ten times a second. Case Zero measured 7
+swapchains for one switch, down from about 55.
+
+**Checked:** build, `--smoke`.
+
+**Owed:** switching WINDOW and FULLSCREEN from the menu in a run, dragging the window's edge.
