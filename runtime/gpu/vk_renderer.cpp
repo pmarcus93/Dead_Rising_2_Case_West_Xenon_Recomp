@@ -4,6 +4,7 @@
 #include "pm4.h"
 #include "pump_split.h"   // part 117: the draw context under the two-core pump
 #include "pump_stats.h"
+#include "present_pacing.h"
 #include "vd.h"
 #include "../host/pacing_graph.h"
 #include "shader_translator.h"
@@ -5428,6 +5429,99 @@ struct Renderer
     // point). rtEnabled is the fact new code gates on; rtSupported is only the
     // probe.
     bool rtEnabled = false;
+    // PRESENT PACING (Pace_* below, runtime/gpu/present_pacing.h for the arithmetic) and
+    // CW_VK_PACE_STATS=1, FRAME PACING AS THE DISPLAY SAW IT. Every present carries a
+    // timing request; the presentation engine reports when each one actually reached the
+    // display, and the gap between consecutive ones, in refresh cycles, is the pacing: at
+    // a 60 fps cap on a 120 Hz display every gap should be 2.
+    //
+    // TWO BACKENDS, chosen at device creation (Pace_ChooseBackend), the first that works:
+    //   VK_EXT_present_timing   the ratified cross-vendor extension (2025): absolute
+    //                           target times on a time domain the swapchain names, and
+    //                           per-stage feedback. NVIDIA's Windows driver 621.47 has it.
+    //   VK_GOOGLE_display_timing  the older one: MoltenVK answers it from each
+    //                           CAMetalDrawable's presentedTime (the macOS path since
+    //                           2026-12), and Mesa offers it on some Linux WSI paths.
+    // Neither means no pacing and no display-timing stats, said once at start-up;
+    // VK_KHR_present_wait still feeds the F6 graph either way.
+    struct Pace
+    {
+        enum class Backend
+        {
+            None,
+            PresentTiming,   // VK_EXT_present_timing
+            DisplayTiming,   // VK_GOOGLE_display_timing
+        };
+        Backend backend = Backend::None;
+        bool surfaceCaps2 = false;  // the instance has VK_KHR_get_surface_capabilities2
+        bool stats = false;         // CW_VK_PACE_STATS=1: print the histogram
+        bool pacing = false;        // schedule each present (CW_VK_PRESENT_PACING=0: off)
+        bool fractional = true;     // CW_VK_PACE_FRACTIONAL=0: whole ratios only
+        // VK_GOOGLE_display_timing
+        PFN_vkGetRefreshCycleDurationGOOGLE refreshCycle = nullptr;
+        PFN_vkGetPastPresentationTimingGOOGLE pastTiming = nullptr;
+        uint32_t nextId = 1;
+#if defined(VK_EXT_present_timing)
+        // VK_EXT_present_timing
+        PFN_vkSetSwapchainPresentTimingQueueSizeEXT setQueueSize = nullptr;
+        PFN_vkGetSwapchainTimingPropertiesEXT timingProps = nullptr;
+        PFN_vkGetSwapchainTimeDomainPropertiesEXT timeDomains = nullptr;
+        PFN_vkGetPastPresentationTimingEXT pastTimingExt = nullptr;
+        VkPresentStageFlagsEXT stage = 0;     // the one stage queried and targeted
+        uint64_t timingPropsCounter = UINT64_MAX;
+#endif
+        // This swapchain's timing setup (Pace_SwapchainCreated): false means no timing
+        // request is attached to its presents.
+        bool swapchainReady = false;
+        uint64_t timeDomainId = 0;
+        PresentPacing::Clock clock = PresentPacing::Clock::Unknown;   // the timestamps' clock
+        uint32_t outstanding = 0;   // presents whose feedback has not come back
+        // THE TIMEBASE CHECK. A target is only meaningful on the presentation engine's
+        // own clock; the first 16 reported display times are compared with the host
+        // clock they are supposed to be on, and scheduling stays off until they agree
+        // (and for the run, loudly, if they do not).
+        uint32_t timebaseSamples = 0, timebaseBad = 0;
+        bool timebaseOk = false, timebaseFailed = false;
+        uint64_t refreshNs = 0, lastActualNs = 0;
+        PresentPacing::Scheduler sched;
+        // VK_EXT_present_timing's RELATIVE form (present_pacing.h HoldCadence), used where
+        // the surface offers relative targets but not absolute ones or no host-readable
+        // time domain: each frame is asked for (holds - 1/2) refreshes after the previous
+        // frame's scanout. No clock, so no timebase check.
+        bool absoluteOk = false, relativeOk = false;   // what device + surface offer
+        bool relative = false;                          // this swapchain uses the relative form
+        PresentPacing::HoldCadence cadence;
+        // CW_VK_PACE_LOW_LATENCY=0 turns this off: how far ahead a frame is scheduled
+        // then follows the frame period again, not what the frame needs.
+        bool lowLatency = true;
+        PresentPacing::LeadControl lead;
+        // The relative form's schedule, by present id: how many refreshes each present was
+        // asked to hold its predecessor for, and whether it had the slack to make it. With
+        // the time the newest one reached the display they predict when the next will show.
+        struct Hold
+        {
+            uint64_t id = 0;
+            uint32_t holds = 0;
+            bool expected = false;
+        };
+        Hold holds[16];
+        // CW_VK_PACE_TRACE=file: one line per reported present, all times on P.clock.
+        FILE* trace = nullptr;
+        struct Sent
+        {
+            uint32_t id = 0;
+            uint64_t waitId = 0, beforeNs = 0, afterNs = 0, targetNs = 0;
+        };
+        Sent sent[64];
+        uint64_t judgedId = 0, judgedNs = 0;   // the last present checked for lateness
+        uint64_t catchups = 0;   // presents sent ASAP because the display fell behind
+        // The last policy logged, so a change of cap or refresh prints one line.
+        PresentPacing::Mode loggedMode = PresentPacing::Mode::Off;
+        uint64_t loggedFrameNs = 0, loggedRefreshNs = 0;
+        uint64_t lateTargets = 0;   // reported later than their target by over half a refresh
+        uint64_t hist[6] = {};      // gaps of 1..5 refreshes, then 6+
+        uint64_t presented = 0;
+    } pace;
     // VK_KHR_present_wait: WHEN EACH FRAME REACHED THE DISPLAY, on every platform whose
     // driver offers it. Each present carries a VkPresentIdKHR; a waiter thread blocks in
     // vkWaitForPresentKHR on each id in turn and the interval between completions is the
@@ -5441,10 +5535,23 @@ struct Renderer
         uint64_t nextId = 1;   // strictly increasing across swapchains, as the spec needs
         std::mutex m;
         std::condition_variable cv;
-        std::deque<std::pair<VkSwapchainKHR, uint64_t>> queue;
+        struct Item
+        {
+            VkSwapchainKHR swapchain;
+            uint64_t id, postNs;
+        };
+        std::deque<Item> queue;
         bool busy = false;     // the waiter is inside vkWaitForPresentKHR
         bool started = false;
         uint64_t completed = 0, timeouts = 0, dropped = 0;
+        // The newest id seen to reach the display: the present pacer's measure of how
+        // far the display has fallen behind the presents (Pace_Target).
+        std::atomic<uint64_t> lastDoneId{ 0 };
+        std::atomic<uint64_t> lastDoneNs{ 0 };   // when (steady clock); written before the id
+        // Present call to display, summed for CW_VK_PACE_STATS: the delay pacing adds
+        // shows here, in every arm and on every backend.
+        std::atomic<uint64_t> doneNs[64] = {};   // by id, on Pace::clock (CW_VK_PACE_TRACE)
+        std::atomic<uint64_t> latencySumNs{ 0 }, latencyMaxNs{ 0 }, latencyCount{ 0 };
     } pw;
     // How many pixel shaders got a route (b) variant module. Zero means RT shadows
     // cannot engage whatever the settings row says, and the tier read says so once.
@@ -7659,6 +7766,624 @@ static void PrintDriverLine(const DeviceCaps& c, const char* tag)
 // ===================================================================================
 // Device bring-up
 // ===================================================================================
+// ---- PRESENT PACING (Renderer::Pace; the arithmetic is gpu/present_pacing.h) -------
+//
+// The flow, per present: Pace_Target names the refresh the frame is for (or 0),
+// Pace_AttachTiming puts that and a feedback request on the present, and Pace_Collect,
+// after the present, drains the display times the engine has reported since: they
+// anchor the refresh grid, verify the timebase and feed CW_VK_PACE_STATS. Nothing here
+// waits: the feedback is whatever has arrived, and a present with no anchor yet goes
+// out as soon as possible.
+
+// After the device exists: the backend's entry points, and the one line that says what
+// engaged. A backend whose entry points do not resolve stands down, loudly.
+void Pace_ResolveEntryPoints()
+{
+    using B = Renderer::Pace::Backend;
+    auto& P = R->pace;
+    if (P.backend == B::DisplayTiming)
+    {
+        P.refreshCycle = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
+            vkGetDeviceProcAddr(R->device, "vkGetRefreshCycleDurationGOOGLE"));
+        P.pastTiming = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
+            vkGetDeviceProcAddr(R->device, "vkGetPastPresentationTimingGOOGLE"));
+        if (!P.refreshCycle || !P.pastTiming)
+            P.backend = B::None;
+        // VK_GOOGLE_display_timing does not name its clock. The platform's convention
+        // is assumed and then CHECKED against the first reported times (Pace_Collect):
+        // MoltenVK reports CLOCK_UPTIME_RAW, Mesa CLOCK_MONOTONIC.
+#if defined(_WIN32)
+        P.clock = PresentPacing::Clock::Qpc;
+#elif defined(__APPLE__)
+        P.clock = PresentPacing::Clock::UptimeRaw;
+#else
+        P.clock = PresentPacing::Clock::Monotonic;
+#endif
+    }
+#if defined(VK_EXT_present_timing)
+    else if (P.backend == B::PresentTiming)
+    {
+        P.setQueueSize = reinterpret_cast<PFN_vkSetSwapchainPresentTimingQueueSizeEXT>(
+            vkGetDeviceProcAddr(R->device, "vkSetSwapchainPresentTimingQueueSizeEXT"));
+        P.timingProps = reinterpret_cast<PFN_vkGetSwapchainTimingPropertiesEXT>(
+            vkGetDeviceProcAddr(R->device, "vkGetSwapchainTimingPropertiesEXT"));
+        P.timeDomains = reinterpret_cast<PFN_vkGetSwapchainTimeDomainPropertiesEXT>(
+            vkGetDeviceProcAddr(R->device, "vkGetSwapchainTimeDomainPropertiesEXT"));
+        P.pastTimingExt = reinterpret_cast<PFN_vkGetPastPresentationTimingEXT>(
+            vkGetDeviceProcAddr(R->device, "vkGetPastPresentationTimingEXT"));
+        if (!P.setQueueSize || !P.timingProps || !P.timeDomains || !P.pastTimingExt)
+            P.backend = B::None;
+    }
+#endif
+    else
+        return;   // nothing was wanted, or Pace_ChooseBackend already said why not
+    if (P.backend == B::None)
+    {
+        fprintf(stderr, "[pace] the display-timing entry points did not resolve: no "
+                        "present pacing and no display-timing stats\n");
+        return;
+    }
+    fprintf(stderr, "[pace] present pacing %s via %s (CW_VK_PRESENT_PACING=0 is the "
+                    "control; CW_VK_PACE_FRACTIONAL=0 keeps whole ratios only); stats %s\n",
+            P.pacing ? (P.fractional ? "ON when a frame cap is below the refresh rate"
+                                     : "ON for whole-refresh caps only")
+                     : "OFF",
+            P.backend == B::PresentTiming ? "VK_EXT_present_timing"
+                                          : "VK_GOOGLE_display_timing",
+            P.stats ? "every ~1200 presents" : "off (CW_VK_PACE_STATS=1)");
+}
+
+// The flags a new swapchain needs for the backend (VK_EXT_present_timing must be asked
+// for at creation; VK_GOOGLE_display_timing needs nothing).
+VkSwapchainCreateFlagsKHR Pace_SwapchainFlags()
+{
+#if defined(VK_EXT_present_timing)
+    if (R->pace.backend == Renderer::Pace::Backend::PresentTiming)
+        return VK_SWAPCHAIN_CREATE_PRESENT_TIMING_BIT_EXT;
+#endif
+    return 0;
+}
+
+// After a swapchain is created: its feedback queue and its time domain. A swapchain
+// that cannot be set up presents with no timing requests (swapchainReady false), and
+// says why; the next rebuild tries again.
+void Pace_SwapchainCreated(VkSwapchainKHR sc)
+{
+    auto& P = R->pace;
+    P.swapchainReady = false;
+    P.outstanding = 0;
+    // The old swapchain's display times are no grid for this one: with VSync off they are
+    // at no fixed phase at all, and the first chain after VSync came back started on one.
+    P.lastActualNs = 0;
+    P.sched.Reset();
+    P.cadence.Reset();
+    P.lead.ResetWindow();
+    P.judgedId = P.judgedNs = 0;
+    if (P.backend == Renderer::Pace::Backend::DisplayTiming)
+    {
+        P.swapchainReady = true;
+        return;
+    }
+#if defined(VK_EXT_present_timing)
+    if (P.backend != Renderer::Pace::Backend::PresentTiming)
+        return;
+    // 32 outstanding reports: far more than the frames that can be queued (the
+    // swapchain's images), and Pace_AttachTiming stops asking before it fills.
+    VkResult qr = P.setQueueSize(R->device, sc, 32);
+    uint32_t n = 0;
+    VkSwapchainTimeDomainPropertiesEXT tdp{
+        VK_STRUCTURE_TYPE_SWAPCHAIN_TIME_DOMAIN_PROPERTIES_EXT
+    };
+    VkResult dr = P.timeDomains(R->device, sc, &tdp, nullptr);
+    n = tdp.timeDomainCount;
+    std::vector<VkTimeDomainKHR> doms(n);
+    std::vector<uint64_t> ids(n);
+    tdp.pTimeDomains = doms.data();
+    tdp.pTimeDomainIds = ids.data();
+    if (dr == VK_SUCCESS && n)
+        dr = P.timeDomains(R->device, sc, &tdp, nullptr);
+    // A domain the host can read, so "now" and the target are on one clock. The
+    // swapchain-local and stage-local domains would need calibration against the host
+    // (vkGetCalibratedTimestampsKHR); none of the drivers this was written against
+    // offers only those, so that case stands down and names what it saw.
+    std::string seen;
+    PresentPacing::Clock clock = PresentPacing::Clock::Unknown;
+    uint64_t id = 0;
+    bool haveStageLocal = false;
+    uint64_t stageLocalId = 0;
+    for (uint32_t i = 0; i < tdp.timeDomainCount && i < n; ++i)
+    {
+        PresentPacing::Clock c = PresentPacing::Clock::Unknown;
+        switch (doms[i])
+        {
+            case VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_KHR:
+                c = PresentPacing::Clock::Qpc; seen += " QPC"; break;
+            case VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR:
+                c = PresentPacing::Clock::Monotonic; seen += " MONOTONIC"; break;
+            case VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_KHR:
+                c = PresentPacing::Clock::MonotonicRaw; seen += " MONOTONIC_RAW"; break;
+            case VK_TIME_DOMAIN_PRESENT_STAGE_LOCAL_EXT:
+                seen += " PRESENT_STAGE_LOCAL";
+                if (!haveStageLocal)
+                    haveStageLocal = true, stageLocalId = ids[i];
+                break;
+            case VK_TIME_DOMAIN_SWAPCHAIN_LOCAL_EXT: seen += " SWAPCHAIN_LOCAL"; break;
+            default: seen += " other(" + std::to_string(int(doms[i])) + ")"; break;
+        }
+        if (clock == PresentPacing::Clock::Unknown && PresentPacing::ClockAvailable(c))
+        {
+            clock = c;
+            id = ids[i];
+        }
+    }
+    static std::string lastLogged;
+    std::string line;
+    // ABSOLUTE where the surface takes absolute targets and a domain the host can read;
+    // else RELATIVE, on the stage-local domain if there is one (its targets are
+    // durations, so its clock needs no calibration). Feedback times on a domain the host
+    // cannot read are taken as nanoseconds (what the stage-local domain reports); the
+    // gap histogram's first line shows whether they are.
+    P.relative = false;
+    if (qr == VK_SUCCESS && dr == VK_SUCCESS && clock == PresentPacing::Clock::Unknown &&
+        P.relativeOk && (haveStageLocal || tdp.timeDomainCount))
+    {
+        P.relative = true;
+        P.clock = PresentPacing::Clock::Unknown;
+        P.timeDomainId = haveStageLocal ? stageLocalId : ids[0];
+        P.swapchainReady = true;
+        P.timingPropsCounter = UINT64_MAX;
+        P.cadence.Reset();
+        char buf[320];
+        snprintf(buf, sizeof buf, "[pace] present timing RELATIVE on %s (time domains:%s): "
+                                  "each frame is placed a whole number of refreshes after "
+                                  "the previous one's scanout%s\n",
+                 haveStageLocal ? "the present-stage-local domain" : "the first domain",
+                 seen.c_str(),
+                 P.absoluteOk ? " (absolute targets need a host-readable domain)" : "");
+        line = buf;
+    }
+    else if (qr != VK_SUCCESS || dr != VK_SUCCESS || clock == PresentPacing::Clock::Unknown)
+    {
+        char buf[320];
+        snprintf(buf, sizeof buf, "[pace] this swapchain's present timing is NOT usable "
+                                  "(queue size %d, time domains %d:%s) — its presents carry "
+                                  "no timing requests\n",
+                 int(qr), int(dr), seen.empty() ? " none" : seen.c_str());
+        line = buf;
+    }
+    else
+    {
+        P.clock = clock;
+        P.timeDomainId = id;
+        P.swapchainReady = true;
+        P.timingPropsCounter = UINT64_MAX;   // re-read the refresh on the next collect
+        if (!P.absoluteOk)
+            P.relative = P.relativeOk;       // a host clock, but only relative targets
+        char buf[320];
+        snprintf(buf, sizeof buf, "[pace] present timing on %s (time domains:%s), feedback "
+                                  "at %s\n",
+                 PresentPacing::ClockName(clock), seen.c_str(),
+                 P.stage == VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT
+                     ? "first pixel out" : "first pixel visible");
+        line = buf;
+    }
+    if (line != lastLogged)   // a resize drag rebuilds dozens of times: say it once
+    {
+        fputs(line.c_str(), stderr);
+        lastLogged = line;
+    }
+#else
+    (void)sc;
+#endif
+}
+
+// The refresh period, re-read every ~120 presents rather than cached for the run: a
+// window dragged to another display keeps its swapchain when the pixel size happens to
+// match, and Low Power Mode or ProMotion can change a panel's rate under us. A stale
+// period puts the chain on the wrong grid. Returns false when the period is unknown.
+static bool Pace_ReadRefresh(bool force = false)
+{
+    auto& P = R->pace;
+    static uint32_t sinceQuery = 0;
+    if (P.refreshNs && !force && ++sinceQuery < 120)
+        return true;
+    sinceQuery = 0;
+    uint64_t ns = 0;
+    if (P.backend == Renderer::Pace::Backend::DisplayTiming)
+    {
+        VkRefreshCycleDurationGOOGLE rc{};
+        if (P.refreshCycle(R->device, R->swap.swapchain, &rc) == VK_SUCCESS)
+            ns = rc.refreshDuration;
+    }
+#if defined(VK_EXT_present_timing)
+    else
+    {
+        VkSwapchainTimingPropertiesEXT tp{ VK_STRUCTURE_TYPE_SWAPCHAIN_TIMING_PROPERTIES_EXT };
+        uint64_t counter = 0;
+        const VkResult r = P.timingProps(R->device, R->swap.swapchain, &tp, &counter);
+        // refreshDuration 0 is the extension saying it does not know: variable refresh,
+        // or a compositor that will not say. Pacing then stands down (Pace_Target).
+        if (r == VK_SUCCESS || r == VK_INCOMPLETE)
+            ns = tp.refreshDuration;
+        P.timingPropsCounter = counter;
+    }
+#endif
+    // A CHANGE is a difference of more than 0.1%. VK_EXT_present_timing's period is
+    // MEASURED (NVIDIA 621.47 on a 144 Hz panel: 6.9433-6.9438 ms from one read to the
+    // next), and treating each wobble as a new display reset the cadence and printed a
+    // line every two seconds. A real change (another monitor, 120 -> 60 Hz in Low Power
+    // Mode) is a hundred times that. Small drifts still update the period, silently.
+    auto differs = [](uint64_t x, uint64_t y) {
+        if (!x || !y)
+            return x != y;
+        const uint64_t d = x > y ? x - y : y - x;
+        return d * 1000 > y;
+    };
+    // Logged only when the rate differs from the last one logged: a swapchain rebuild
+    // clears refreshNs, and a resize drag rebuilds dozens of times.
+    static uint64_t lastLoggedNs = UINT64_MAX;
+    if (lastLoggedNs == UINT64_MAX || differs(ns, lastLoggedNs))
+    {
+        if (ns)
+            fprintf(stderr, "[pace] display refresh %.4f ms (%.3f Hz)%s\n", double(ns) / 1e6,
+                    1e9 / double(ns),
+                    lastLoggedNs != UINT64_MAX ? " — changed; pacing re-anchors" : "");
+        else
+            fprintf(stderr, "[pace] display refresh UNKNOWN to the presentation engine "
+                            "(variable refresh?) — no pacing until it reports one\n");
+        lastLoggedNs = ns;
+    }
+    if (differs(ns, P.refreshNs))
+    {
+        P.lastActualNs = 0;     // the old grid's anchor means nothing now
+        P.sched.Reset();
+        P.cadence.Reset();
+    }
+    P.refreshNs = ns;
+    return ns != 0;
+}
+
+static uint64_t SteadyNs(std::chrono::steady_clock::time_point t)
+{
+    return uint64_t(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count());
+}
+
+// The policy in force: the cap (two vblanks) against the refresh.
+static PresentPacing::Policy Pace_Policy()
+{
+    return PresentPacing::Classify(uint64_t(Vd_VblankPeriodUs()) * 2000, R->pace.refreshNs,
+                                   R->pace.fractional);
+}
+
+// One reported display time (ns on P.clock), from either backend.
+static void Pace_Observe(uint64_t a, uint64_t targetNs)
+{
+    auto& P = R->pace;
+    if (!a)
+        return;
+    // THE TIMEBASE CHECK: a display time reported now is in the recent past on the
+    // right clock. The first 16 decide; more than 2 misfits and scheduling stays off.
+    if (!P.timebaseOk && !P.timebaseFailed && P.clock != PresentPacing::Clock::Unknown)
+    {
+        const uint64_t now = PresentPacing::ClockNowNs(P.clock);
+        const bool fits = now && a <= now + 2'000'000ull && now - a < 1'000'000'000ull;
+        P.timebaseBad += !fits;
+        if (++P.timebaseSamples >= 16)
+        {
+            if (P.timebaseBad <= 2)
+            {
+                P.timebaseOk = true;
+                fprintf(stderr, "[pace] timebase verified: display times are on %s "
+                                "(latest %.2f ms before now; %u of 16 misfit)\n",
+                        PresentPacing::ClockName(P.clock),
+                        now > a ? double(now - a) / 1e6 : 0.0, P.timebaseBad);
+            }
+            else
+            {
+                P.timebaseFailed = true;
+                fprintf(stderr, "[pace] the presentation engine's display times are NOT on "
+                                "%s (%u of 16 misfit; latest %lld ms from now) — present "
+                                "scheduling OFF for the run, stats only\n",
+                        PresentPacing::ClockName(P.clock), P.timebaseBad,
+                        (long long)((int64_t(now) - int64_t(a)) / 1000000));
+            }
+        }
+    }
+    const bool late = targetNs && PresentPacing::LateOnDisplay(a, targetNs, Pace_Policy());
+    P.lateTargets += late;
+    if (targetNs && P.lowLatency)
+        P.lead.NoteShown(late, Pace_Policy());
+    // The gap histogram is CW_VK_PACE_STATS only; the pacing needs just the anchor.
+    // On a domain the host cannot read the units are assumed to be nanoseconds; the
+    // first gaps are printed once so a wrong assumption shows as gaps that are not
+    // multiples of the refresh.
+    static int unitChecks = 0;
+    if (P.stats && P.clock == PresentPacing::Clock::Unknown && P.lastActualNs &&
+        a > P.lastActualNs && P.refreshNs && unitChecks < 4)
+        fprintf(stderr, "[pace] feedback gap %.3f ms = %.2f refreshes (units check: "
+                        "should be near a whole number)\n",
+                double(a - P.lastActualNs) / 1e6,
+                double(a - P.lastActualNs) / double(P.refreshNs)), ++unitChecks;
+    if (P.stats && P.lastActualNs && a > P.lastActualNs && P.refreshNs)
+    {
+        const uint64_t gap = (a - P.lastActualNs + P.refreshNs / 2) / P.refreshNs;
+        ++P.hist[gap == 0 ? 0 : std::min<uint64_t>(gap, 6) - 1];
+        ++P.presented;
+    }
+    if (a > P.lastActualNs)
+        P.lastActualNs = a;
+}
+
+// After each present: drain the display times reported since the last call.
+void Pace_Collect()
+{
+    using B = Renderer::Pace::Backend;
+    auto& P = R->pace;
+    if (P.backend == B::None || !P.swapchainReady)
+        return;
+    if (!Pace_ReadRefresh() && !P.refreshNs)
+        return;
+    if (P.backend == B::DisplayTiming)
+    {
+        VkPastPresentationTimingGOOGLE t[16];
+        uint32_t n = 16;
+        if (P.pastTiming(R->device, R->swap.swapchain, &n, t) < 0)
+            return;
+        for (uint32_t i = 0; P.trace && i < n; ++i)
+        {
+            const auto& e = P.sent[t[i].presentID % 64];
+            if (e.id != t[i].presentID)
+                continue;
+            fprintf(P.trace, "%u %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n", e.id,
+                    (unsigned long long)e.beforeNs, (unsigned long long)e.afterNs,
+                    (unsigned long long)e.targetNs,
+                    (unsigned long long)PresentPacing::ClockToNs(P.clock, t[i].desiredPresentTime),
+                    (unsigned long long)PresentPacing::ClockToNs(P.clock, t[i].actualPresentTime),
+                    (unsigned long long)PresentPacing::ClockNowNs(P.clock),
+                    (unsigned long long)e.waitId,
+                    (unsigned long long)R->pw.doneNs[e.waitId % 64].load(),
+                    (unsigned long long)g_gpuNsOfFrame, (unsigned long long)P.refreshNs);
+        }
+        for (uint32_t i = 0; i < n; ++i)
+            Pace_Observe(PresentPacing::ClockToNs(P.clock, t[i].actualPresentTime),
+                         PresentPacing::ClockToNs(P.clock, t[i].desiredPresentTime));
+    }
+#if defined(VK_EXT_present_timing)
+    else
+    {
+        // In order, complete reports only. VK_INCOMPLETE means more are waiting: one
+        // more round, then the rest next present.
+        for (int round = 0; round < 2; ++round)
+        {
+            VkPresentStageTimeEXT st[16];
+            VkPastPresentationTimingEXT t[16];
+            for (int i = 0; i < 16; ++i)
+            {
+                t[i] = { VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_EXT };
+                t[i].presentStageCount = 1;
+                t[i].pPresentStages = &st[i];
+            }
+            VkPastPresentationTimingInfoEXT info{
+                VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT
+            };
+            info.swapchain = R->swap.swapchain;
+            VkPastPresentationTimingPropertiesEXT props{
+                VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_PROPERTIES_EXT
+            };
+            props.presentationTimingCount = 16;
+            props.pPresentationTimings = t;
+            const VkResult r = P.pastTimingExt(R->device, &info, &props);
+            if (r != VK_SUCCESS && r != VK_INCOMPLETE)
+                return;
+            P.outstanding -= std::min(P.outstanding, props.presentationTimingCount);
+            if (props.timingPropertiesCounter != P.timingPropsCounter &&
+                P.timingPropsCounter != UINT64_MAX)
+                Pace_ReadRefresh(true);   // the engine says its timing changed: re-read
+            for (uint32_t i = 0; i < props.presentationTimingCount; ++i)
+            {
+                if (!t[i].reportComplete || !t[i].presentStageCount ||
+                    !(st[i].stage & P.stage))
+                    continue;
+                Pace_Observe(PresentPacing::ClockToNs(P.clock, st[i].time),
+                             // A relative present's targetTime is a duration, not a time.
+                             t[i].targetTime && !P.relative
+                                 ? PresentPacing::ClockToNs(P.clock, t[i].targetTime)
+                                 : 0);
+            }
+            if (r != VK_INCOMPLETE)
+                break;
+        }
+    }
+#endif
+    // ONE WINDOW PER FRAME CAP: a window that straddles a cap change mixes two
+    // distributions and reads as bad pacing whatever either was. A change closes the
+    // window early (marked partial) and the next one starts clean; each line names the
+    // cap, the refresh and the cadence it measured.
+    static int windowCapUs = 0;
+    const int capUs = Vd_VblankPeriodUs();
+    const bool capChanged = windowCapUs && capUs != windowCapUs;
+    if (P.stats && (P.presented >= 1200 || (capChanged && P.presented)))
+    {
+        const double k = 100.0 / double(P.presented);
+        const PresentPacing::Policy pol = PresentPacing::Classify(
+            uint64_t(windowCapUs) * 2000, P.refreshNs, P.fractional);
+        const uint64_t shown = R->pw.latencyCount.load(std::memory_order_relaxed);
+        char capText[32];
+        if (windowCapUs > 1000)
+            snprintf(capText, sizeof capText, "cap %.2f fps", 500000.0 / double(windowCapUs));
+        else
+            snprintf(capText, sizeof capText, "cap OFF");
+        fprintf(stderr, "[pace] %s on %.3f Hz (%s%s)%s: %llu presents, gap in "
+                        "refreshes: 1:%.1f%% 2:%.1f%% 3:%.1f%% 4:%.1f%% 5:%.1f%% 6+:%.1f%% | "
+                        "scheduled %llu, rebased %llu, late %llu, catch-ups %llu, "
+                        "pulled in %llu | present to display %.1f ms mean, %.1f max, "
+                        "lead %.1f ms%s\n",
+                capText, P.refreshNs ? 1e9 / double(P.refreshNs) : 0.0,
+                !P.pacing ? "pacing off"
+                : pol.mode == PresentPacing::Mode::Whole ? "whole"
+                : pol.mode == PresentPacing::Mode::Fractional ? "fractional" : "stood down",
+                P.pacing && !P.timebaseOk && !P.relative ? ", timebase unverified"
+                : P.relative ? ", relative" : "",
+                capChanged ? " (partial, cap changed)" : "",
+                (unsigned long long)P.presented, P.hist[0] * k, P.hist[1] * k,
+                P.hist[2] * k, P.hist[3] * k, P.hist[4] * k, P.hist[5] * k,
+                (unsigned long long)P.sched.scheduled, (unsigned long long)P.sched.rebases,
+                (unsigned long long)P.lateTargets, (unsigned long long)P.catchups,
+                (unsigned long long)P.lead.pulls,
+                shown ? double(R->pw.latencySumNs.load(std::memory_order_relaxed)) /
+                            double(shown) / 1e6
+                      : 0.0,
+                double(R->pw.latencyMaxNs.load(std::memory_order_relaxed)) / 1e6,
+                double(P.lead.LeadNs(pol)) / 1e6, P.lowLatency ? "" : " (not used)");
+        R->pw.latencySumNs.store(0, std::memory_order_relaxed);
+        R->pw.latencyMaxNs.store(0, std::memory_order_relaxed);
+        R->pw.latencyCount.store(0, std::memory_order_relaxed);
+        P.lead.pulls = 0;
+        P.sched.scheduled = P.sched.rebases = 0;
+        P.lateTargets = 0;
+        P.catchups = 0;
+        P.presented = 0;
+        for (uint64_t& h : P.hist)
+            h = 0;
+    }
+    windowCapUs = capUs;
+}
+
+// What this present asks of the display: an absolute target on P.clock in ns, a
+// relative one in ns after the previous frame's scanout, or neither ("as soon as
+// possible"). Every stand-down has a reason, logged once per change of cap, refresh or
+// mode.
+struct PaceRequest
+{
+    uint64_t absNs = 0;
+    uint64_t relNs = 0;
+};
+
+PaceRequest Pace_Target()
+{
+    auto& P = R->pace;
+    PaceRequest req;
+    if (!P.pacing || !P.swapchainReady || !P.refreshNs)
+        return req;
+    if (!P.relative && (!P.lastActualNs || !P.timebaseOk))
+        return req;
+    // FIFO only: MAILBOX and IMMEDIATE (VSync off) show frames as they come, and
+    // VK_EXT_present_timing forbids a target on them (VUID-VkPresentTimingsInfoEXT-12235).
+    if (R->swap.mode != VK_PRESENT_MODE_FIFO_KHR)
+        return req;
+    const uint64_t frameNs = uint64_t(Vd_VblankPeriodUs()) * 2000;   // two vblanks
+    const PresentPacing::Policy pol =
+        PresentPacing::Classify(frameNs, P.refreshNs, P.fractional);
+    // The same 0.1% rule as Pace_ReadRefresh: a measured period wobbles.
+    const uint64_t dR = P.refreshNs > P.loggedRefreshNs ? P.refreshNs - P.loggedRefreshNs
+                                                        : P.loggedRefreshNs - P.refreshNs;
+    if (pol.mode != P.loggedMode || frameNs != P.loggedFrameNs ||
+        dR * 1000 > P.refreshNs)
+    {
+        const double ratio = double(frameNs) / double(P.refreshNs);
+        if (pol.mode == PresentPacing::Mode::Whole)
+            fprintf(stderr, "[pace] cap %.2f fps on %.3f Hz: every frame held %u refreshes "
+                            "(%s)\n",
+                    1e9 / double(frameNs), 1e9 / double(P.refreshNs), pol.k,
+                    P.relative ? "relative targets" : "absolute targets");
+        else if (pol.mode == PresentPacing::Mode::Fractional)
+            fprintf(stderr, "[pace] cap %.2f fps on %.3f Hz: FRACTIONAL cadence, %.4f "
+                            "refreshes a frame, holds %u and %u in a fixed rotation (%s)\n",
+                    1e9 / double(frameNs), 1e9 / double(P.refreshNs), ratio,
+                    unsigned(ratio), unsigned(ratio) + 1,
+                    P.relative ? "relative targets" : "absolute targets");
+        else
+        {
+            // OFF is the 1 ms vblank (a 2 ms, 500 fps ceiling that never binds): name it,
+            // rather than print the ceiling or a 0.00 cap next to a non-zero ratio.
+            char cap[32];
+            if (frameNs > 2'000'000)
+                snprintf(cap, sizeof cap, "cap %.2f fps", 1e9 / double(frameNs));
+            else
+                snprintf(cap, sizeof cap, "cap OFF");
+            fprintf(stderr, "[pace] %s on %.3f Hz (%.4f refreshes a frame): "
+                            "pacing stands down — %s\n",
+                    cap, 1e9 / double(P.refreshNs), ratio, pol.reason);
+        }
+        P.loggedMode = pol.mode;
+        P.loggedFrameNs = frameNs;
+        P.loggedRefreshNs = P.refreshNs;
+        P.sched.Reset();
+        P.cadence.Reset();
+        P.lead = {};
+    }
+    if (pol.mode == PresentPacing::Mode::Off)
+        return req;
+    if (P.lowLatency)
+        P.lead.NoteGpu(g_gpuNsOfFrame);
+    if (!P.relative)
+    {
+        req.absNs = P.sched.Next(pol, P.lastActualNs, PresentPacing::ClockNowNs(P.clock),
+                                 P.lowLatency ? &P.lead : nullptr);
+        return req;
+    }
+    // THE RELATIVE FORM'S ONE GUARD. Its targets are durations, so the cadence's average
+    // equals the cap only as exactly as the refresh period is known; a display that
+    // falls behind would let presents queue up to the swapchain's depth (latency, then
+    // a blocked acquire on cw-draw). present_wait says how many presents have not
+    // reached the display: past two, this one goes as soon as possible (one short hold)
+    // and the cadence continues. Counted as catch-ups in CW_VK_PACE_STATS.
+    uint32_t holds = P.cadence.Next(pol);
+    if (R->pw.on)
+    {
+        const uint64_t sent = R->pw.nextId - 1;   // this present's own id
+        const uint64_t done = R->pw.lastDoneId.load(std::memory_order_acquire);
+        // May already belong to a newer id: then the prediction reads late by one frame
+        // for one present, and Pull asks for a whole window of agreement.
+        const uint64_t doneNs = R->pw.lastDoneNs.load(std::memory_order_relaxed);
+        auto& mine = P.holds[sent % 16];
+        mine = { sent, 1, false };
+        if (done && sent > done + 2)
+        {
+            ++P.catchups;
+            return req;
+        }
+        if (P.lowLatency && done && doneNs)
+        {
+            // Was the newest shown present late? Only one whose predecessor was checked
+            // too, and that had the slack to be on time: a frame the CPU sent late says
+            // nothing about the margin.
+            const auto& d = P.holds[done % 16];
+            if (done != P.judgedId)
+            {
+                if (done == P.judgedId + 1 && d.id == done && d.expected)
+                    P.lead.NoteShown(doneNs > P.judgedNs + d.holds * P.refreshNs +
+                                                  P.refreshNs / 2,
+                                     pol);
+                P.judgedId = done;
+                P.judgedNs = doneNs;
+            }
+            // When this one will show: the newest display time plus every hold since.
+            uint64_t showNs = doneNs + holds * P.refreshNs;
+            for (uint64_t id = done + 1; id < sent; ++id)
+                showNs += (P.holds[id % 16].id == id ? P.holds[id % 16].holds : 1) *
+                          P.refreshNs;
+            const int64_t slack = int64_t(showNs) -
+                                  int64_t(SteadyNs(std::chrono::steady_clock::now())) -
+                                  int64_t(P.lead.LeadNs(pol));
+            mine.expected = slack >= 0;
+            if (slack < 0 && P.lead.sincePull != UINT32_MAX)
+                P.lead.NotePush();
+            if (P.lead.Pull(slack, pol) && holds >= 2)
+            {
+                --holds;
+                P.lead.sincePull = 0;
+                ++P.lead.pulls;
+            }
+        }
+        mine.holds = holds;
+    }
+    req.relNs = uint64_t(holds) * P.refreshNs - P.refreshNs / 2;
+    ++P.sched.scheduled;
+    return req;
+}
+
 bool CreateDevice()
 {
     VkApplicationInfo app{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
@@ -7702,6 +8427,26 @@ bool CreateDevice()
         fprintf(stderr, "[vk] swapchain: SDL named no instance extensions — "
                         "presenting through the readback path instead.\n");
         R->wantSwapchain = false;
+    }
+    // VK_KHR_get_surface_capabilities2, where the loader has it: the only way to ask a
+    // surface whether it supports VK_EXT_present_timing (Pace_ChooseBackend). Inserted
+    // FIRST for the reason the portability extension below is: the validation fallbacks
+    // pop_back() what they added. Without it the present-timing backend stands down and
+    // says so; nothing else uses it.
+    if (R->wantSwapchain)
+    {
+        uint32_t n = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+        std::vector<VkExtensionProperties> have(n);
+        vkEnumerateInstanceExtensionProperties(nullptr, &n, have.data());
+        for (const VkExtensionProperties& e : have)
+            if (!strcmp(e.extensionName, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME))
+            {
+                instExts.insert(instExts.begin(),
+                                VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+                R->pace.surfaceCaps2 = true;
+                break;
+            }
     }
 #if defined(__APPLE__)
     // MoltenVK is a PORTABILITY driver: the loader hides it from vkEnumeratePhysicalDevices
@@ -8192,6 +8937,136 @@ bool CreateDevice()
     // The spec REQUIRES enabling VK_KHR_portability_subset on a device that advertises it.
     devExts.push_back("VK_KHR_portability_subset");
 #endif
+    // PRESENT PACING AND ITS STATS, on every platform (Renderer::Pace). The backend is
+    // chosen here because both are device extensions; CW_VK_PRESENT_PACING=0 is the
+    // control (the timing requests still go out, with no target, so CW_VK_PACE_STATS=1
+    // reads the same feedback in both arms).
+    R->pace.stats = EnvOn("CW_VK_PACE_STATS");
+    if (const char* t = Env("CW_VK_PACE_TRACE"))
+        if ((R->pace.trace = fopen(t, "w")))
+            setvbuf(R->pace.trace, nullptr, _IOLBF, 1 << 12),   // whole lines survive a quit
+                fprintf(R->pace.trace, "id before_ns after_ns target_ns desired_ns actual_ns "
+                                   "seen_ns wait_id wait_done_ns gpu_ns refresh_ns\n");
+    // =0 is the control for the short lead (present_pacing.h, LOW LATENCY).
+    if (const char* l = Env("CW_VK_PACE_LOW_LATENCY"))
+        R->pace.lowLatency = atoi(l) != 0;
+    {
+        const char* e = Env("CW_VK_PRESENT_PACING");
+        R->pace.pacing = !(e && atoi(e) == 0);
+        const char* f = Env("CW_VK_PACE_FRACTIONAL");
+        R->pace.fractional = !(f && atoi(f) == 0);
+    }
+#if defined(VK_EXT_present_timing)
+    VkPhysicalDevicePresentTimingFeaturesEXT ptFeat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT
+    };
+#endif
+    if (R->wantSwapchain && (R->pace.stats || R->pace.pacing))
+    {
+        using B = Renderer::Pace::Backend;
+        std::string why;   // each backend's reason for standing down, for the log
+#if defined(VK_EXT_present_timing)
+        const char* calibrated = caps.HasExt("VK_KHR_calibrated_timestamps")
+                                     ? "VK_KHR_calibrated_timestamps"
+                                 : caps.HasExt("VK_EXT_calibrated_timestamps")
+                                     ? "VK_EXT_calibrated_timestamps"
+                                     : nullptr;
+        if (!caps.HasExt(VK_EXT_PRESENT_TIMING_EXTENSION_NAME))
+            why += "no VK_EXT_present_timing";
+        else if (!caps.HasExt(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) || !calibrated)
+            why += "VK_EXT_present_timing without its dependencies (present_id2, "
+                   "calibrated_timestamps)";
+        else if (!R->pace.surfaceCaps2)
+            why += "VK_EXT_present_timing, but the instance lacks "
+                   "VK_KHR_get_surface_capabilities2 to ask the surface";
+        else
+        {
+            VkPhysicalDevicePresentTimingFeaturesEXT q{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_TIMING_FEATURES_EXT
+            };
+            VkPhysicalDeviceFeatures2 have{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+            have.pNext = &q;
+            vkGetPhysicalDeviceFeatures2(R->physical, &have);
+            VkPresentTimingSurfaceCapabilitiesEXT sc{
+                VK_STRUCTURE_TYPE_PRESENT_TIMING_SURFACE_CAPABILITIES_EXT
+            };
+            VkSurfaceCapabilities2KHR sc2{ VK_STRUCTURE_TYPE_SURFACE_CAPABILITIES_2_KHR };
+            sc2.pNext = &sc;
+            VkPhysicalDeviceSurfaceInfo2KHR si{
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SURFACE_INFO_2_KHR
+            };
+            si.surface = R->swap.surface;
+            auto getCaps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
+                vkGetInstanceProcAddr(R->instance,
+                                      "vkGetPhysicalDeviceSurfaceCapabilities2KHR"));
+            const bool capsOk =
+                getCaps2 && getCaps2(R->physical, &si, &sc2) == VK_SUCCESS;
+            // The stage whose time is the display time: first pixel out (scanout
+            // start) where offered, else first pixel visible. Without either the
+            // feedback cannot anchor the refresh grid.
+            const VkPresentStageFlagsEXT stage =
+                (sc.presentStageQueries & VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT)
+                    ? VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT
+                : (sc.presentStageQueries & VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT)
+                    ? VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT
+                    : 0;
+            fprintf(stderr, "[pace] VK_EXT_present_timing: features presentTiming=%u "
+                            "absolute=%u relative=%u; this surface: supported=%u "
+                            "absolute=%u relative=%u, stage queries 0x%x%s\n",
+                    q.presentTiming, q.presentAtAbsoluteTime, q.presentAtRelativeTime,
+                    sc.presentTimingSupported, sc.presentAtAbsoluteTimeSupported,
+                    sc.presentAtRelativeTimeSupported, sc.presentStageQueries,
+                    capsOk ? "" : " (surface query FAILED)");
+            if (!capsOk || !q.presentTiming || !sc.presentTimingSupported || !stage)
+                why += "VK_EXT_present_timing not usable on this surface (no timing "
+                       "feedback at a display stage)";
+            else
+            {
+                R->pace.backend = B::PresentTiming;
+                R->pace.stage = stage;
+                R->pace.absoluteOk =
+                    q.presentAtAbsoluteTime && sc.presentAtAbsoluteTimeSupported;
+                R->pace.relativeOk =
+                    q.presentAtRelativeTime && sc.presentAtRelativeTimeSupported;
+                // Scheduling needs absolute or relative targets; with neither the
+                // backend still gives stats, and Pace_Target stands down.
+                if (!R->pace.absoluteOk && !R->pace.relativeOk && R->pace.pacing)
+                    R->pace.pacing = false,
+                    why += "VK_EXT_present_timing takes no target times on this surface "
+                           "(stats only)";
+                ptFeat.presentTiming = VK_TRUE;
+                ptFeat.presentAtAbsoluteTime = R->pace.absoluteOk;
+                ptFeat.presentAtRelativeTime = R->pace.relativeOk;
+                ptFeat.pNext = v13.pNext;
+                v13.pNext = &ptFeat;
+                devExts.push_back(VK_EXT_PRESENT_TIMING_EXTENSION_NAME);
+                devExts.push_back(VK_KHR_PRESENT_ID_2_EXTENSION_NAME);
+                devExts.push_back(calibrated);
+            }
+        }
+#else
+        why += "built against Vulkan headers without VK_EXT_present_timing";
+#endif
+        if (R->pace.backend == B::None)
+        {
+            if (caps.HasExt(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME))
+            {
+                R->pace.backend = B::DisplayTiming;
+                devExts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+            }
+            else
+                why += "; no VK_GOOGLE_display_timing";
+        }
+        if (R->pace.backend == B::None)
+            fprintf(stderr, "[pace] present pacing and display-timing stats UNAVAILABLE on "
+                            "this device (%s). Frames are shown by FIFO alone; a cap that "
+                            "does not divide the refresh rate judders by construction\n",
+                    why.c_str());
+        else if (!why.empty() && R->pace.backend == B::DisplayTiming)
+            fprintf(stderr, "[pace] using VK_GOOGLE_display_timing (%s)\n", why.c_str());
+        else if (!why.empty())
+            fprintf(stderr, "[pace] %s\n", why.c_str());
+    }
     if (R->pw.on)
     {
         devExts.push_back(VK_KHR_PRESENT_ID_EXTENSION_NAME);
@@ -8219,6 +9094,7 @@ bool CreateDevice()
                         "(CW_VK_NO_PRESENT_WAIT=1 is the control)\n",
                 R->pw.on ? "ON" : "did not resolve, OFF");
     }
+    Pace_ResolveEntryPoints();
     if (R->rtEnabled)
     {
         // The five entry points stage 2 uses, plus the scratch alignment the BLAS
@@ -14957,7 +15833,7 @@ void PresentWait_Thread()
     {
         std::unique_lock<std::mutex> lk(P.m);
         P.cv.wait(lk, [&] { return !P.queue.empty(); });
-        const auto [swapchain, id] = P.queue.front();
+        const auto [swapchain, id, postNs] = P.queue.front();
         P.queue.pop_front();
         P.busy = true;
         lk.unlock();
@@ -14970,6 +15846,15 @@ void PresentWait_Thread()
         if (rc == VK_SUCCESS)
         {
             ++P.completed;
+            const uint64_t nowNs = SteadyNs(now);
+            P.doneNs[id % 64].store(PresentPacing::ClockNowNs(R->pace.clock));
+            P.lastDoneNs.store(nowNs, std::memory_order_relaxed);
+            P.lastDoneId.store(id, std::memory_order_release);
+            const uint64_t waited = nowNs > postNs ? nowNs - postNs : 0;
+            P.latencySumNs.fetch_add(waited, std::memory_order_relaxed);
+            P.latencyCount.fetch_add(1, std::memory_order_relaxed);
+            if (waited > P.latencyMaxNs.load(std::memory_order_relaxed))
+                P.latencyMaxNs.store(waited, std::memory_order_relaxed);
             if (haveLast)
             {
                 const double ms =
@@ -15007,7 +15892,7 @@ void PresentWait_Post(VkSwapchainKHR swapchain, uint64_t id)
             P.queue.pop_front();
             ++P.dropped;
         }
-        P.queue.emplace_back(swapchain, id);
+        P.queue.push_back({ swapchain, id, SteadyNs(std::chrono::steady_clock::now()) });
     }
     P.cv.notify_all();
 }
@@ -15040,6 +15925,15 @@ void DestroySwapchainObjects()
     if (R->swap.swapchain)
         vkDestroySwapchainKHR(R->device, R->swap.swapchain, nullptr);
     R->swap.swapchain = VK_NULL_HANDLE;
+    // The present-pacing chain belongs to THIS swapchain's display: a rebuild may be a
+    // move to another monitor (the built-in 120 Hz panel vs a 144 Hz external), so the
+    // refresh is read again and the grid re-anchored on the new swapchain's first
+    // measured present. Until then Pace_Target answers 0 ("as soon as possible").
+    R->pace.refreshNs = 0;
+    R->pace.lastActualNs = 0;
+    R->pace.sched.Reset();
+    R->pace.swapchainReady = false;
+    R->pace.outstanding = 0;
 }
 
 bool CreateSwapchain(uint32_t wantW, uint32_t wantH)
@@ -15123,8 +16017,13 @@ bool CreateSwapchain(uint32_t wantW, uint32_t wantH)
     // differently-spelled FIFO; ask for one more than the minimum and let the driver clamp.
     uint32_t images = std::max(caps.minImageCount + 1,
                                mode == VK_PRESENT_MODE_MAILBOX_KHR ? 3u : 2u);
+    // CW_VK_SWAP_IMAGES=N: measurement arm, how many images can queue for the display.
+    if (const char* n = Env("CW_VK_SWAP_IMAGES"))
+        images = std::max(caps.minImageCount, uint32_t(atoi(n)));
     if (caps.maxImageCount && images > caps.maxImageCount)
         images = caps.maxImageCount;
+    fprintf(stderr, "[vk] swapchain images: asked %u (surface min %u, max %u)\n", images,
+            caps.minImageCount, caps.maxImageCount);
 
     VkSwapchainKHR old = R->swap.swapchain;
     VkSwapchainCreateInfoKHR sci{ VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
@@ -15172,8 +16071,19 @@ bool CreateSwapchain(uint32_t wantW, uint32_t wantH)
     sci.presentMode = mode;
     sci.clipped = VK_TRUE;
     sci.oldSwapchain = old;
+    sci.flags |= Pace_SwapchainFlags();
     VkSwapchainKHR fresh = VK_NULL_HANDLE;
-    const VkResult rc = vkCreateSwapchainKHR(R->device, &sci, nullptr, &fresh);
+    VkResult rc = vkCreateSwapchainKHR(R->device, &sci, nullptr, &fresh);
+    if (rc != VK_SUCCESS && sci.flags)
+    {
+        // A driver that advertised present timing for this surface and then refused a
+        // swapchain asking for it: present without it for the run, and say so.
+        fprintf(stderr, "[pace] vkCreateSwapchainKHR refused the present-timing flag (%d) "
+                        "— present timing OFF for the run\n", int(rc));
+        R->pace.backend = Renderer::Pace::Backend::None;
+        sci.flags = 0;
+        rc = vkCreateSwapchainKHR(R->device, &sci, nullptr, &fresh);
+    }
     if (rc != VK_SUCCESS)
     {
         fprintf(stderr, "[vk] vkCreateSwapchainKHR failed (%d)\n", int(rc));
@@ -15192,6 +16102,7 @@ bool CreateSwapchain(uint32_t wantW, uint32_t wantH)
     R->swap.mode = mode;
     R->swap.width = extent.width;
     R->swap.height = extent.height;
+    Pace_SwapchainCreated(fresh);
 
     uint32_t got = 0;
     vkGetSwapchainImagesKHR(R->device, fresh, &got, nullptr);
@@ -15776,6 +16687,7 @@ void RecordSwapchainBlit(Image& source, uint32_t width, uint32_t height)
 // submit that contains the blit, and it waits on that submit's semaphore rather than on
 // a fence — which is the whole reason this is cheaper than the readback: nothing on the
 // CPU waits for the GPU to finish the frame before the window can show it.
+
 void PresentSwapchain()
 {
     if (R->swap.acquired == UINT32_MAX)
@@ -15791,14 +16703,68 @@ void PresentSwapchain()
     VkPresentIdKHR pid{ VK_STRUCTURE_TYPE_PRESENT_ID_KHR };
     pid.swapchainCount = 1;
     pid.pPresentIds = &presentId;
+    // The present's timing request (Renderer::Pace): the refresh it is for, if pacing
+    // engaged, and a request for feedback on when it reached the display.
+    const PaceRequest preq = Pace_Target();
+    const uint64_t targetNs = preq.absNs;
+    VkPresentTimeGOOGLE pt{ R->pace.nextId,
+                            targetNs ? PresentPacing::NsToClock(R->pace.clock, targetNs) : 0 };
+    VkPresentTimesInfoGOOGLE pti{ VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE };
+#if defined(VK_EXT_present_timing)
+    VkPresentTimingInfoEXT pte{ VK_STRUCTURE_TYPE_PRESENT_TIMING_INFO_EXT };
+    VkPresentTimingsInfoEXT ptis{ VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT };
+#endif
+    if (R->pace.swapchainReady &&
+        R->pace.backend == Renderer::Pace::Backend::DisplayTiming)
+    {
+        ++R->pace.nextId;
+        pti.swapchainCount = 1;
+        pti.pTimes = &pt;
+        pi.pNext = &pti;
+    }
+#if defined(VK_EXT_present_timing)
+    else if (R->pace.swapchainReady &&
+             R->pace.backend == Renderer::Pace::Backend::PresentTiming)
+    {
+        pte.timeDomainId = R->pace.timeDomainId;
+        pte.targetTime = targetNs ? PresentPacing::NsToClock(R->pace.clock, targetNs) : 0;
+        if (preq.relNs)
+        {
+            // A duration after the previous present's targetTimeDomainPresentStage. On
+            // the stage-local domain (clock Unknown) that is nanoseconds.
+            pte.flags = VK_PRESENT_TIMING_INFO_PRESENT_AT_RELATIVE_TIME_BIT_EXT;
+            pte.targetTime = R->pace.clock == PresentPacing::Clock::Unknown
+                                 ? preq.relNs
+                                 : PresentPacing::NsToClock(R->pace.clock, preq.relNs);
+        }
+        pte.targetTimeDomainPresentStage = R->pace.stage;
+        // Feedback for every present while the queue has room (it is drained after
+        // every present, so it never comes close); past that the present goes out with
+        // no request rather than failing with VK_ERROR_PRESENT_TIMING_QUEUE_FULL_EXT.
+        if (R->pace.outstanding < 24)
+        {
+            pte.presentStageQueries = R->pace.stage;
+            ++R->pace.outstanding;
+        }
+        ptis.swapchainCount = 1;
+        ptis.pTimingInfos = &pte;
+        pi.pNext = &ptis;
+    }
+#endif
     if (R->pw.on)
     {
         pid.pNext = pi.pNext;
         pi.pNext = &pid;
     }
+    const uint64_t beforeNs = PresentPacing::ClockNowNs(R->pace.clock);
     const VkResult rc = vkQueuePresentKHR(R->queue, &pi);
+    if (R->pace.trace)
+        R->pace.sent[pt.presentID % 64] = { pt.presentID, presentId, beforeNs,
+                                            PresentPacing::ClockNowNs(R->pace.clock),
+                                            targetNs };
     if (R->pw.on && (rc == VK_SUCCESS || rc == VK_SUBOPTIMAL_KHR))
         PresentWait_Post(R->swap.swapchain, presentId);
+    Pace_Collect();
     // The present-CALL interval, the graph's fallback when there is no present_wait.
     {
         static std::chrono::steady_clock::time_point lastCall{};

@@ -379,6 +379,7 @@ add_executable(cw_runtime
     gpu/vd.cpp
     gpu/pm4.cpp
     gpu/pump_split.cpp               # Case Zero part 117 (imported part 12): the PM4 pump on two cores (CW_PUMP_SPLIT)
+    gpu/present_pacing.cpp           # present pacing arithmetic, whole and fractional cadence (Case Zero #22, #50)
     # gpu/parallel_record.cpp — part 7's per-range secondaries + deferred replay, PARKED
     # (part 8): superseded by Case Zero's part-89 recorder ("resolve serial, record
     # parallel"), which subsumes the deferred-replay win and adds worker recording that
@@ -788,3 +789,12 @@ endif()
 endif()
 message(STATUS "Game version for bug reports: ${CW_GAME_VERSION}")
 set_source_files_properties(host/bug_report.cpp PROPERTIES COMPILE_DEFINITIONS "CW_GAME_VERSION=\"${CW_GAME_VERSION}\"")
+
+# THE PRESENT-PACING SCHEDULER'S CHECK (tools/present_pacing_test.cpp): the cadence
+# predictions for whole and fractional refresh ratios against a simulated FIFO display.
+# Pure arithmetic, so it builds in seconds and needs nothing the runtime needs. Run
+# `present_pacing_test` from the build tree; exit 1 = a prediction failed.
+add_executable(present_pacing_test
+    ${CMAKE_CURRENT_SOURCE_DIR}/../tools/present_pacing_test.cpp
+    gpu/present_pacing.cpp)
+target_include_directories(present_pacing_test PRIVATE gpu)

@@ -2140,3 +2140,50 @@ when the GPU has finished, not when the frame is shown. Judge pacing there with 
 at; the F6 key itself was not pressed.
 
 **Owed:** F6 in play, Windows and Linux.
+
+## §31: Each frame is timed to a screen refresh (Case Zero #2, #10, #22, #50), 2026-12-26
+
+| | |
+|---|---|
+| **From** | `48bd173`, `1aace5d`, `a29fbda`, `8240490`, `be065d6`, `8f565e5`, `05384de`, `249f387`, `b2f44c1`, `f4c637e`, taken as one end state |
+| **Change** | With VSync on and a cap below the refresh rate, each present names the refresh it is for, so frames stay up equally long |
+| **Why one end state** | Before `f4c637e` (#50) a finished frame waited for a share of the frame period, which Case Zero measured as 44 ms at 30 fps against 21 ms after |
+| **Files** | `runtime/gpu/present_pacing.*`, `vk_renderer.cpp`, `tools/present_pacing_test.cpp` |
+| **Controls** | `CW_VK_PRESENT_PACING=0` (off), `CW_VK_PACE_LOW_LATENCY=0` (the longer wait), `CW_VK_PACE_FRACTIONAL=0` (whole ratios only) |
+| **Instruments** | `CW_VK_PACE_STATS=1`, `CW_VK_PACE_TRACE=<file>`, `CW_VK_SWAP_IMAGES=N` |
+
+It uses `VK_EXT_present_timing` where the driver has it, else `VK_GOOGLE_display_timing` (macOS). With
+neither, or when the reported times are not on the clock they should be, it stands down and the `[pace]`
+lines say why. The method is in Case Zero's `docs/present-pacing.md`. No guest address is involved.
+
+**What differs from Case Zero:** the MetalFX parts are left out, because MetalFX is not here.
+`present_pacing.cpp` is the same as there.
+
+**How to measure it:**
+
+* Fullscreen. In a window MoltenVK can report the time its own callback ran in place of the display time.
+* With the game in front. As soon as another app is, most times are stand-ins again.
+* With the cap from the settings file. `CW_FPS_CAP=30` gives 31.25 fps, which does not divide 120 Hz.
+
+**Measured on an M4 Pro, macOS, borderless, 120 Hz, VSync on, title screen, 1280x720, MSAA off.** One run
+an arm. Only stretches with real display times are scored. "Wait" is from the present call to the display.
+
+| Cap | Arm | frames scored | held evenly | median wait |
+|---|---|---|---|---|
+| 30 | pacing off | 950 | 99.8% | 14.1 ms |
+| 30 | `CW_VK_PACE_LOW_LATENCY=0` | 800 | 99.6% | 33.6 ms |
+| 30 | **default** | 1,000 | 99.7% | 15.7 ms |
+| 60 | pacing off | 400 | 0.8% (mostly 1.5 and 2.5 refreshes in turn) | 16.1 ms |
+| 60 | **default** | 550 | 100% | 18.6 ms |
+
+So at 30 fps pacing changed nothing that can be seen here and costs 1.6 ms. At 60 fps it made uneven
+frames even. An earlier 30 fps run of the long-wait arm read 26.1 ms, so that figure moves between runs.
+
+`present_pacing_test` passes, and a copy of the scheduler broken on purpose fails it. Crowd level, 115 s in
+a window (peak 4,254 draws): 0 guest faults, 0 missing shaders, `truncated=0`.
+
+**Found on the way, not from this change:** in Fullscreen (not Borderless) the swapchain was rebuilt about
+twice a second, because the wanted size is in pixels and the surface comes back in points. The high-density
+window of Case Zero, not imported yet, is the likely fix.
+
+**Owed:** switching VSync off and on during play, play with a pad, Windows, Linux, other refresh rates.
