@@ -2190,7 +2190,7 @@ mode is FIFO either way, so this does not test a tearing mode.
 **Found on the way, not from this change:** in Fullscreen, and after switching to Borderless from the menu
 during a run, the swapchain was rebuilt many times (110 and 16). It did not happen in the nine runs that
 started in Borderless. **Corrected:** this entry first said that it went on for the whole run and that points
-against pixels was the likely cause. The logs show a burst that ended by itself, and §38 has the cause.
+against pixels was the likely cause. The logs show a burst that ended by itself, and §36 has the cause.
 
 **Owed:** play with a pad, Windows, Linux, other refresh rates.
 
@@ -2230,7 +2230,64 @@ later menu, and `settings_menu_test.cpp` checks the caps on 120 Hz.
 
 **Owed:** a real screen at another refresh rate, moving the window between screens, Windows, Linux.
 
-## §36: The Mac window uses the screen's real pixels (Case Zero #2), 2026-12-26
+## §33: Repeated draws and new textures cost less (Case Zero #17, #19), 2026-12-26
+
+| | |
+|---|---|
+| **From** | `26883dc` (caches), `65bcf48` (decode on workers), `b125fd4` (images, staging, transfer queue), `a9d22d0` (log line) |
+| **Change** | The per-draw tables are smaller to read, and the first decode of a texture leaves the draw thread |
+| **Why** | Both are draw thread time. Case Zero read 6.92 to 6.45 ms on one pair of runs and called it preliminary |
+| **Files** | `runtime/gpu/vk_renderer.cpp` |
+| **Guest addresses** | None |
+
+| Control | What it brings back | In the log |
+|---|---|---|
+| `CW_VK_TEXMEMO_1WAY=1` | One texture memo entry per slot | `[texmemo] two memo entries` or `one memo entry` |
+| `CW_VK_TEXMEMO_OLD_LOOKUP=1` | Two table lookups on a memo miss | `[texmemo] one lookup` or `two lookups` |
+| `CW_VK_NO_TEX_WORKERS=1` | Decode, image and staging copy on the draw thread | `[texasync] ON` or `OFF`, and the counter `texture: async decode queued` |
+| `CW_VK_COPY_QUEUE=1` | Not a control: turns the transfer queue on | `[texcopy] ... ON` or `OFF` |
+
+The new table layouts, the pipeline table and the capture filled in place have no switch, as in Case Zero.
+The comparison for those is a build from before this section.
+
+**What differs from Case Zero:**
+
+* **The transfer queue is off by default.** Case Zero turns it on where the device has one. A texture
+  refreshed in place is copied into an image that an earlier frame may still be reading, and nothing orders
+  two queues there. MoltenVK has no such queue, so it has run in neither port. Case Zero has the same gap.
+* The golden texture store and its gravel texture are not here, so those parts of the moved code are left out.
+* `CreateImage` writes a log line, not a counter, when a memory block cannot be allocated, because a worker
+  can be the caller and only the draw thread may write counters.
+* `CW_VK_TEXMEMO_1WAY` and `CW_VK_TEXMEMO_OLD_LOOKUP` log both sides.
+
+`af6f8ec`, the stale chunk fix that Case Zero made later, is already here (see the log entry of the
+macOS submit changes).
+
+**Checked:** each commit builds and passes `--smoke`; `present_pacing_test`, `refresh_caps_test` and
+`settings_menu_test` pass. Two throwaway tests on code taken from the file: the pipeline table and
+`FlatCache` against `std::unordered_map` (2.2 million random operations, address and undefined behaviour
+sanitizers) match, and the worker queue ran 43,979 decode and copy jobs under the thread sanitizer with no
+race and no wrong byte.
+
+**In the game** (M4 Pro, 30 fps, MSAA off, all with 0 guest faults, 0 missing shaders and `truncated=0`):
+
+| Run | Result |
+|---|---|
+| Title, default | 125 textures decoded on workers, memo served 82.9% |
+| Title, build before this section | memo served 80.0% |
+| Crowd 115 s, default | 1,342 textures on workers, memo served 74.8% |
+| Crowd 115 s, all three controls | none on workers, memo served 71.5% |
+| Crowd 115 s, `CW_VK_TEXMEMO_VERIFY=1` | 0 disagreements |
+| Title, `CW_VK_TEXMEMO_VERIFY_POISON=1` | all 1.18 million checks disagree, so the check can fail |
+
+Two pictures a side in play show the same scene with the same textures. Neither has a crowd in view.
+
+Title with the validation layer, against the build before this section: the same three messages on both, the same
+number of times. Together with §34 to §36, crowd level in fullscreen for 115 s (peak 4,228 draws) is clean too.
+
+**Owed:** speed (uncapped), pictures of a crowd, `CW_VK_COPY_QUEUE=1`, Windows and Linux.
+
+## §34: The Mac window uses the screen's real pixels (Case Zero #2), 2026-12-26
 
 | | |
 |---|---|
@@ -2249,10 +2306,14 @@ screen (`39dfd09`, `b147f6e`) is not taken here.
 
 **Checked:** build, `--smoke`, `settings_menu_test`, `refresh_caps_test`, `present_pacing_test`.
 
-**Owed:** every check in the game: sharpness, the size of the window at launch, the RESOLUTION list, the mouse
-in the settings panel, frame times with the larger drawable, a 1x screen, moving between screens.
+**In the game** (M4 Pro, 30 fps, MSAA off, one run an arm): a 1280x720 window has a 1280x720 swapchain, and 1058x596
+with `CW_NO_HIGHDPI=1`. Fullscreen has 2294x1438 against 1147x719. Crowd level, 115 s each in fullscreen: 0
+guest faults and 0 missing shaders on both sides, and mean heavy frame 34.68 and 34.70 ms.
 
-## §37: The Mac offers WINDOW and FULLSCREEN (Case Zero #2), 2026-12-26
+**Owed:** sharpness by eye, the RESOLUTION list, the mouse in the settings panel, a 1x screen, moving between
+screens.
+
+## §35: The Mac offers WINDOW and FULLSCREEN (Case Zero #2), 2026-12-26
 
 | | |
 |---|---|
@@ -2267,9 +2328,11 @@ in the settings panel, frame times with the larger drawable, a 1x screen, moving
 
 **Checked:** `settings_menu_test` loads a saved 2 as 1 on macOS and reads the two names.
 
-**Owed:** a start with `display_mode=2` in the settings file.
+**In the game:** a start with `display_mode=2` loads as 1, opens at 2294x1438 and has 0 rebuilds, against 110
+before. The very first start of the new build drew nothing in 50 s; the same run later was fine. A first start
+on this Mac is known to be slow.
 
-## §38: The swapchain waits for a moving window (Case Zero #2), 2026-12-26
+## §36: The swapchain waits for a moving window (Case Zero #2), 2026-12-26
 
 | | |
 |---|---|
@@ -2287,11 +2350,14 @@ layer already has its new size. Each frame then saw "wanted 1058x596, swapchain 
 fullscreen` and `window drawable 1147x719`, and none after that.
 
 So the rebuilds were a burst during the switch and not a loop that went on, and points against pixels was
-the cause only in the old Fullscreen mode (§37).
+the cause only in the old Fullscreen mode (§35).
 
 **Limit:** while the window thread is held up, retries still happen ten times a second. Case Zero measured 7
 swapchains for one switch, down from about 55.
 
 **Checked:** build, `--smoke`.
 
-**Owed:** switching WINDOW and FULLSCREEN from the menu in a run, dragging the window's edge.
+**In the game:** WINDOW to FULLSCREEN and back from the menu took 5 rebuilds each way, against 16 for one switch
+before. The last size was right both times, and the game stayed at 30 fps with no faults.
+
+**Owed:** dragging the window's edge.
