@@ -1846,3 +1846,41 @@ early, missing or double reset, and no data race. Two copies broken on purpose b
 
 **Owed:** speed runs, a long play session (the helper resets sooner after the fence than before),
 Windows and Linux.
+
+## §27: Held items show their own texture (Case Zero #12: `395458c`, `a214cc2`), 2026-12-25
+
+A held item can show another object's picture. Case Zero found two ways for that to happen, both in
+code this game shares.
+
+| part | what changes | control |
+|---|---|---|
+| Slot reuse | With the texture heap full, a new texture that fails to build gives its recycled slot to a free list. It used to move the counter back, which handed out a slot a live texture still owned | none |
+| Captured scenes | A block-compressed fetch at a captured scene's address is served from guest memory. A resolve cannot write a compressed format, so it is never the scene | `CW_VK_SNAPSHOT_ANY_FORMAT=1` |
+
+* **Merge:** no conflicts. No guest address is involved.
+* **Not covered:** an uncompressed texture at such an address. By format alone it looks like a real
+  read of the scene.
+* Case Zero never confirmed in play that these cause the wrong textures its players reported.
+
+**Forced failures.** A temporary build, not committed, failed every eighth image built in a recycled
+slot and counted live owners each time a slot was handed out. Crowd level, 80 s,
+`CW_VK_MAX_TEXTURES=256`:
+
+| | this code | old slot code |
+|---|---|---|
+| Forced failures | 94 | 81 |
+| Reused from the free list | 94 | 0 |
+| Slot handed out while still owned | 0 | 264 |
+
+Judge a run at 256 slots by its counters only. Most textures find no slot, so the picture is broken
+on both sides. At the default 65,536 slots this path is not reached in these runs.
+
+The same build treated one captured scene's address as compressed, on the title: refused 159 times by
+default, 0 with the control.
+
+**Final build, default settings.** M4 Pro, 30 fps cap, MSAA off, no sound: two crowd runs, 115 s and
+105 s, with 0 guest faults, 0 `no translated shader`, `truncated=0` and no freeze. Neither fix engaged:
+0 compressed fetches at a captured scene and no full heap. The picture looks right.
+
+**Owed:** a play session that picks up, throws and swaps items at the default heap size; Windows and
+Linux.
